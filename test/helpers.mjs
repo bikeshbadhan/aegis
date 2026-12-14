@@ -1,5 +1,6 @@
 import { createWorker } from "../src/index.ts";
 import { createHash, randomBytes } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 export const digest = (name) =>
   createHash("sha256")
     .update(name + "/")
@@ -23,6 +24,7 @@ export function setup(handler = clear, overrides = {}) {
     work = [];
   const token = randomBytes(32).toString("hex");
   const env = {
+    AUTH_MODE: "local",
     AEGIS_TOKEN: token,
     GOOGLE_API_KEY: "mock-key",
     BITLY_TOKEN: "fake",
@@ -51,4 +53,44 @@ export function setup(handler = clear, overrides = {}) {
     return { status: res.status, headers: res.headers, data: await res.json() };
   }
   return { run, calls };
+}
+
+export function createMemoryThreatDb() {
+  const sqlite = new DatabaseSync(":memory:");
+  const wrap = (sql, params = []) => ({
+    bind: (...next) => wrap(sql, next),
+    run: async () => {
+      const res = sqlite.prepare(sql).run(...params);
+      return { success: true, meta: { changes: res.changes } };
+    },
+    first: async (col) => {
+      const row = sqlite.prepare(sql).get(...params);
+      if (!row) return null;
+      return col ? row[col] : row;
+    },
+    all: async () => ({
+      results: sqlite.prepare(sql).all(...params),
+      success: true,
+    }),
+  });
+  return {
+    prepare: (sql) => wrap(sql),
+    batch: async (stmts) => {
+      sqlite.exec("BEGIN");
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.all());
+        sqlite.exec("COMMIT");
+        return out;
+      } catch (e) {
+        sqlite.exec("ROLLBACK");
+        throw e;
+      }
+    },
+    exec: async (sql) => {
+      sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+    rawDb: sqlite,
+  };
 }

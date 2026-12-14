@@ -1,7 +1,10 @@
 import { Miniflare, Response, convertV4MiniflareOptions } from "miniflare";
 import assert from "node:assert/strict";
+import { sessionFixture } from "./session.mjs";
 import { randomBytes } from "node:crypto";
-const token = randomBytes(32).toString("hex");
+import { readFileSync } from "node:fs";
+const {bindings,token:makeToken} = sessionFixture();
+const token = makeToken();
 const calls = [];
 const mf = new Miniflare(
   convertV4MiniflareOptions({
@@ -14,21 +17,24 @@ const mf = new Miniflare(
         scriptPath: "dist/index.js",
         compatibilityDate: "2026-12-01",
         ratelimits: {
-          LIMITER: { namespace_id: "50501", simple: { limit: 8, period: 60 } },
+          LIMITER: { namespace_id: "50501", simple: { limit: 13, period: 60 } },
         },
         kvNamespaces: ["REPUTATION"],
+        d1Databases: ["THREAT_DB"],
         durableObjects: {
           PROVIDER_BUDGET: { className: "ProviderBudget", useSQLite: true },
         },
         bindings: {
-          AEGIS_TOKEN: token,
+          ...bindings,
           GOOGLE_API_KEY: "test",
-          CACHE_SECRET: token,
+          ENABLE_GOOGLE_KV: "false",
+          CACHE_SECRET: randomBytes(32).toString("hex"),
           BITLY_TOKEN: "test",
           RADAR_TOKEN: "test",
+          ABUSECH_AUTH_KEY: "test",
           INTEL_TOKEN: "test",
           INTEL_ACCOUNT_ID: "a".repeat(32),
-          INTEL_MONTHLY_LIMIT: "1",
+          INTEL_MONTHLY_LIMIT: "2",
           SCANNER_TOKEN: "test",
           SCANNER_ACCOUNT_ID: "a".repeat(32),
           SCAN_MONTHLY_LIMIT: "1",
@@ -42,6 +48,19 @@ const mf = new Miniflare(
             });
           if (host === "safebrowsing.googleapis.com")
             return Response.json({ cacheDuration: "300s" });
+          if (host === "urlhaus-api.abuse.ch")
+            return Response.json({
+              query_status: "ok",
+              urls: [
+                {
+                  url: "https://malware.example.org/dropper.bin",
+                  url_status: "online",
+                  threat: "malware_download",
+                },
+              ],
+            });
+          if (host === "threatfox-api.abuse.ch")
+            return Response.json({ query_status: "no_result" });
           if (host === "api.cloudflare.com") {
             const u = new URL(req.url);
             if (u.pathname.endsWith("/ranking/top"))
@@ -59,6 +78,15 @@ const mf = new Miniflare(
                 result: {
                   domain: u.searchParams.get("domain"),
                   risk_types: [{ name: "Phishing" }],
+                },
+              });
+            if (u.pathname.endsWith("/intel/url"))
+              return Response.json({
+                success: true,
+                result: {
+                  hostname: "example.org",
+                  full_url: u.searchParams.get("url"),
+                  risk_type: [{ name: "Phishing" }],
                 },
               });
             if (u.pathname.endsWith("/v2/scan"))
@@ -88,22 +116,64 @@ try {
     (await mf.dispatchFetch("https://worker.example/health")).status,
     200,
   );
+  const db = await mf.getD1Database("THREAT_DB", "aegis");
+  async function migrate(file) {
+    const sql = readFileSync(new URL("../migrations/" + file, import.meta.url), "utf8");
+    const statements = sql.split(";").map((s) => s.trim()).filter(Boolean);
+    await db.batch(statements.map((s) => db.prepare(s)));
+  }
+  await migrate("0001_threat_feeds.sql");
+  const oldSchema = await mf.dispatchFetch("https://worker.example/v1/status", {
+    headers: { Authorization: "Bearer " + token },
+  });
+  assert.equal((await oldSchema.json()).database.healthy, false);
   const result = await check({ bitlyCode: "Demo", userInitiated: true });
-  assert.equal(result.verdict, "LOW_RISK", JSON.stringify(result));
+  assert.equal(result.action, "HOLD", JSON.stringify(result));
+  assert.equal(result.evidence.threatdb, "UNAVAILABLE");
   assert.equal(result.ttlSeconds, 0);
   assert.equal(result.domain, "example.org");
   assert(!JSON.stringify(result).includes("sensitive"));
-  assert.equal((await check({ domain: "example.org" })).verdict, "LOW_RISK");
+  await migrate("0002_indicator_scope.sql");
+  const cold = await check({ domain: "example.org" });
+  assert.equal(cold.action, "HOLD");
+  assert.equal(cold.ttlSeconds, 0);
   assert.deepEqual(calls, ["api-ssl.bitly.com", "safebrowsing.googleapis.com"]);
   const store = await mf.getKVNamespace("REPUTATION", "aegis");
   const keys = (await store.list()).keys;
-  assert.equal(keys.length, 1);
-  assert.match(keys[0].name, /^v1:[a-f0-9]{64}$/);
+  assert.equal(keys.length, 0, "host checks should leave KV untouched");
   const worker = await mf.getWorker("aegis");
   await worker.scheduled({ cron: "17 3 * * *" });
+  const warmed = await check({ domain: "example.org" });
+  assert.equal(warmed.verdict, "LOW_RISK");
+  assert.equal(warmed.evidence.radar, "UNLISTED");
   assert(
     (await store.get("radar:popular:v2", "json")).domains.includes("demo1.org"),
   );
+  const { createHash } = await import("node:crypto");
+  const malwareFull = createHash("sha256")
+    .update("malware.example.org/dropper.bin")
+    .digest("base64");
+  const malwarePrefix = Buffer.from(malwareFull, "base64")
+    .subarray(0, 4)
+    .toString("base64");
+  const d1Match = await check(
+    { prefixes: [malwarePrefix] },
+    "/v1/threat-hashes",
+  );
+  assert.equal(d1Match.matches.length, 1);
+  assert.equal(d1Match.matches[0].source, "urlhaus");
+
+  const urlIntelRes = await check(
+    {
+      url: "https://example.org/uploads/malicious-file",
+      userInitiated: true,
+      sendFullUrl: true,
+    },
+    "/v1/url-intel",
+  );
+  assert.equal(urlIntelRes.action, "BLOCK");
+  assert.equal(urlIntelRes.evidence.urlIntel, "PHISHING");
+
   const suspects = await Promise.all(
     ["paypa1.com", "g00gle.com"].map((domain) => check({ domain })),
   );
@@ -111,6 +181,18 @@ try {
     "LIMIT_REACHED",
     "PHISHING",
   ]);
+  const statusRes = await mf.dispatchFetch("https://worker.example/v1/status", {
+    method: "GET",
+    headers: { Authorization: "Bearer " + token },
+  });
+  const statusData = await statusRes.json();
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusData.status, "ok");
+  assert.deepEqual(statusData.issues, []);
+  assert.equal(statusData.database.coverage.length, 2);
+  assert.equal(statusData.database.healthy, true);
+  assert.equal(statusData.database.totalIndicators, 1);
+  assert.equal(statusData.quotas.intel.used, 2);
   const scan = {
     domain: "example.org",
     userInitiated: true,
@@ -126,7 +208,7 @@ try {
   assert.equal((await check({ domain: "bit.ly" })).action, "HOLD");
   assert.equal((await check({ domain: "example.org" })).error, "RATE_LIMITED");
   console.log(
-    "PASS • Workers runtime, simulated upstreams, scheduled Radar, KV, atomic budgets, public scan, privacy",
+    "PASS • Workers runtime, D1 feeds, URL Intel, Radar KV, atomic budgets, public scan, /v1/status, privacy",
   );
 } finally {
   await mf.dispose();

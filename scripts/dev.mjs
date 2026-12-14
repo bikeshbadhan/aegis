@@ -3,12 +3,13 @@ import { parseEnv } from "node:util";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const secrets = parseEnv(readFileSync(".dev.vars", "utf8"));
-const bindings = {};
+const bindings = { AUTH_MODE: "local" };
 for (const name of [
   "AEGIS_TOKEN",
   "GOOGLE_API_KEY",
   "BITLY_TOKEN",
   "CACHE_SECRET",
+  "ENABLE_GOOGLE_KV",
   "ENABLE_DNS",
   "RADAR_TOKEN",
   "INTEL_ACCOUNT_ID",
@@ -17,6 +18,12 @@ for (const name of [
   "SCANNER_TOKEN",
   "SCANNER_ACCOUNT_ID",
   "SCAN_MONTHLY_LIMIT",
+  "ABUSECH_AUTH_KEY",
+  "ENABLE_OPENPHISH",
+  "OPENPHISH_FEED_URL",
+  "ENABLE_PHISHTANK",
+  "PHISHTANK_APP_KEY",
+  "PHISHTANK_FEED_URL",
 ]) {
   if (secrets[name]) bindings[name] = secrets[name];
 }
@@ -36,17 +43,24 @@ const mf = new Miniflare(
       LIMITER: { namespace_id: "50501", simple: { limit: 30, period: 60 } },
     },
     kvNamespaces: ["REPUTATION"],
+    d1Databases: ["THREAT_DB"],
     durableObjects: {
       PROVIDER_BUDGET: { className: "ProviderBudget", useSQLite: true },
     },
   }),
 );
 await mf.ready;
-if (bindings.RADAR_TOKEN) {
+if (
+  bindings.RADAR_TOKEN ||
+  bindings.ABUSECH_AUTH_KEY ||
+  bindings.ENABLE_OPENPHISH === "true" ||
+  bindings.PHISHTANK_APP_KEY ||
+  bindings.ENABLE_PHISHTANK === "true"
+) {
   const worker = await mf.getWorker();
   await worker
     .scheduled({ cron: "17 3 * * *" })
-    .catch(() => console.warn("Radar refresh unavailable."));
+    .catch(() => console.warn("Scheduled refresh unavailable."));
 }
 console.log(
   "AEGIS ready at http://127.0.0.1:8787. Press Ctrl+C to stop. Restart after edits.",

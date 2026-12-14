@@ -1,12 +1,28 @@
-import { dns, intelligence, radar, refreshRadar } from "./cloudflare.ts";
+import { clerkUser } from "./auth.ts";
+import {
+  dns,
+  intelligence,
+  radar,
+  radarMetadata,
+  refreshRadar,
+  urlIntelligence,
+} from "./cloudflare.ts";
 export { ProviderBudget } from "./cloudflare.ts";
+import { enabledFeeds, feedHealth } from "./feed-health.ts";
+import { refreshThreatFeeds } from "./feeds.ts";
 import { scan } from "./scanner.ts";
+import {
+  getThreatDbHealth,
+  lookupHostThreats,
+  lookupThreatPrefixes,
+} from "./threat-db.ts";
 import {
   BodyTooLarge,
   indicators,
   isShortener,
   parseInput,
   parsePrefixes,
+  parseUrlIntelInput,
   readJson,
 } from "./input.ts";
 import {
@@ -16,7 +32,7 @@ import {
   urlCandidates,
 } from "./providers.ts";
 import type { Env, Transport, Cache } from "./providers.ts";
-import type { Input } from "./input.ts";
+import type { Input, UrlIntelInput } from "./input.ts";
 
 function json(data: unknown, status = 200, headers = {}) {
   return Response.json(data, {
@@ -82,7 +98,7 @@ async function check(
 
   warnings.push(...indicators(host));
   let googleDiagnostic: string | undefined;
-  const [rep, dnsResult, ranking] = await Promise.all([
+  const [rep, dnsResult, ranking, threatDbResult] = await Promise.all([
     reputation(host, env, send, ctx, memory).catch((error) => {
       if (env.LOCAL_GOOGLE_DIAGNOSTICS === "true")
         googleDiagnostic =
@@ -91,33 +107,44 @@ async function check(
     }),
     dns(host, env, send),
     radar(host, env),
+    lookupHostThreats(env.THREAT_DB, host, Date.now(), enabledFeeds(env)),
   ]);
   if (ranking === "LOOKALIKE") warnings.push("RADAR_LOOKALIKE");
   if (dnsResult.status === "FILTERED") warnings.push("DNS_FILTER_SIGNAL");
+  const threatDbMatch = threatDbResult.status === "MATCH";
   const intelResult = await intelligence(
     host,
     env,
     send,
     env.LOCAL_PROVIDER_TESTING === "true" ||
-      (!rep?.threat && warnings.length > 0),
+      (!rep?.threat && !threatDbMatch && warnings.length > 0),
   );
   const intel = intelResult.status;
-  const directRisk = intel === "PHISHING" || intel === "MALWARE";
+  const directRisk =
+    intel === "PHISHING" || intel === "MALWARE" || threatDbMatch;
   const reasons = [...warnings];
-  if (directRisk || intel === "OTHER_RISK") reasons.unshift("CF_" + intel);
+  if (threatDbResult.status === "MATCH")
+    reasons.unshift("THREAT_DB_" + threatDbResult.source.toUpperCase());
+  if (intel === "PHISHING" || intel === "MALWARE" || intel === "OTHER_RISK")
+    reasons.unshift("CF_" + intel);
   if (dnsResult.status === "INCONCLUSIVE") reasons.push("DNS_INCONCLUSIVE");
+  if (threatDbResult.status === "UNAVAILABLE")
+    reasons.push("THREAT_DB_UNAVAILABLE");
   if (rep?.threat) reasons.unshift(rep.threat);
   else if (!rep)
     reasons.push(
       env.GOOGLE_API_KEY ? "PROVIDER_UNAVAILABLE" : "PROVIDER_NOT_CONFIGURED",
     );
-  else if (!directRisk) reasons.push("NO_HOST_MATCH");
+  else if (!directRisk && threatDbResult.status !== "UNAVAILABLE")
+    reasons.push("NO_HOST_MATCH");
   const verdict =
     rep?.threat || directRisk
       ? "HIGH_RISK"
       : warnings.length || intel === "OTHER_RISK"
         ? "SUSPICIOUS"
-        : rep && dnsResult.status !== "INCONCLUSIVE"
+        : rep &&
+            dnsResult.status !== "INCONCLUSIVE" &&
+            threatDbResult.status !== "UNAVAILABLE"
           ? "LOW_RISK"
           : "UNABLE_TO_VERIFY";
   const action = {
@@ -127,8 +154,13 @@ async function check(
     UNABLE_TO_VERIFY: "HOLD",
   }[verdict];
   // A short code can be retargeted. Only its destination's reputation may be reused.
+  const expires = Math.min(
+    rep?.expires ?? 0,
+    "expires" in threatDbResult ? threatDbResult.expires : Infinity,
+  );
   const ttlSeconds =
     !rep ||
+    threatDbResult.status === "UNAVAILABLE" ||
     "bitlyCode" in input ||
     warnings.length > 0 ||
     intel === "OTHER_RISK" ||
@@ -136,7 +168,7 @@ async function check(
       ? 0
       : Math.min(
           dnsResult.status === "DISABLED" ? 900 : dnsResult.ttl,
-          Math.max(0, Math.floor((rep.expires - Date.now()) / 1000)),
+          Math.max(0, Math.floor((expires - Date.now()) / 1000)),
         );
   return json({
     scope: "HOST_ONLY",
@@ -159,6 +191,7 @@ async function check(
       dns: dnsResult.status,
       radar: ranking,
       intel,
+      threatdb: threatDbResult.status,
     },
     reputation: directRisk
       ? "MATCH"
@@ -178,15 +211,74 @@ async function check(
   });
 }
 
+async function checkUrlIntel(input: UrlIntelInput, env: Env, send: Transport) {
+  if (isShortener(input.host))
+    return unresolved("SHORT_LINK_REQUIRES_RESOLUTION");
+  const warnings = [...indicators(input.host)];
+  if (input.http) warnings.push("UNENCRYPTED_DESTINATION");
+  const intelResult = await urlIntelligence(input.url, input.host, env, send);
+  const intel = intelResult.status;
+  const directRisk = intel === "PHISHING" || intel === "MALWARE";
+  const reasons = [...warnings];
+  if (directRisk || intel === "OTHER_RISK") reasons.unshift("CF_" + intel);
+  else if (intel === "DISABLED") reasons.push("CF_URL_INTEL_DISABLED");
+  else if (intel === "UNAVAILABLE" || intel === "LIMIT_REACHED")
+    reasons.push("PROVIDER_UNAVAILABLE");
+  else if (intel === "NO_MATCH") reasons.push("NO_URL_MATCH");
+  else reasons.push("CF_URL_INTEL_NO_CLASSIFICATION");
+  const verdict = directRisk
+    ? "HIGH_RISK"
+    : warnings.length || intel === "OTHER_RISK"
+      ? "SUSPICIOUS"
+      : "UNABLE_TO_VERIFY";
+  const action = {
+    HIGH_RISK: "BLOCK",
+    SUSPICIOUS: "WARN",
+    UNABLE_TO_VERIFY: "HOLD",
+  }[verdict];
+  return json({
+    scope: "URL_INTEL",
+    domain: input.host,
+    verdict,
+    action,
+    reasons,
+    ...(env.LOCAL_PROVIDER_TESTING === "true" && "diagnostic" in intelResult
+      ? { intelDiagnostic: intelResult.diagnostic }
+      : {}),
+    ...(env.LOCAL_PROVIDER_TESTING === "true" &&
+    "contentCategories" in intelResult &&
+    intelResult.contentCategories
+      ? { contentCategories: intelResult.contentCategories }
+      : {}),
+    ttlSeconds: 0,
+    evidence: {
+      urlIntel: intel,
+    },
+    reputation: directRisk
+      ? "MATCH"
+      : intel === "NO_MATCH"
+        ? "NO_MATCH"
+        : "UNAVAILABLE",
+  });
+}
+
 export function createWorker(send: Transport) {
   const memory: Cache = new Map();
   return {
     async scheduled(
-      _event: ScheduledController,
+      event: ScheduledController,
       env: Env,
       _ctx: ExecutionContext,
     ) {
-      await refreshRadar(env, send);
+      // A failed Radar request must not prevent the independent feed job.
+      const results = await Promise.allSettled([
+        !event.cron || event.cron === "17 3 * * *"
+          ? refreshRadar(env, send)
+          : undefined,
+        enabledFeeds(env).length ? refreshThreatFeeds(env, send) : undefined,
+      ]);
+      if (results.some((result) => result.status === "rejected"))
+        throw Error("Scheduled refresh unavailable");
     },
     async fetch(
       req: Request,
@@ -202,19 +294,97 @@ export function createWorker(send: Transport) {
           url.pathname === "/v1/public-scan" ||
           url.pathname === "/v1/public-scan/result";
         const isUrlLookup = url.pathname === "/v1/url-hashes";
-        if (!isScan && !isUrlLookup && url.pathname !== "/v1/check")
-          return error("NOT_FOUND", 404);
-        if (req.method !== "POST")
-          return error("METHOD_NOT_ALLOWED", 405, { Allow: "POST" });
-        if (!env.AEGIS_TOKEN || env.AEGIS_TOKEN.length < 32 || !env.LIMITER)
-          return error("NOT_READY", 503);
+        const isThreatHashes = url.pathname === "/v1/threat-hashes";
+        const isUrlIntel = url.pathname === "/v1/url-intel";
+        const isStatus = url.pathname === "/v1/status";
         if (
-          !(await authorised(req.headers.get("authorization"), env.AEGIS_TOKEN))
+          !isScan &&
+          !isUrlLookup &&
+          !isThreatHashes &&
+          !isUrlIntel &&
+          !isStatus &&
+          url.pathname !== "/v1/check"
         )
-          return error("UNAUTHORIZED", 401);
-        // One team token, one per-location budget. No IP or device identifier needed.
-        if (!(await env.LIMITER.limit({ key: "team-v1" })).success)
+          return error("NOT_FOUND", 404);
+        if (isStatus) {
+          if (req.method !== "GET")
+            return error("METHOD_NOT_ALLOWED", 405, { Allow: "GET" });
+        } else if (req.method !== "POST")
+          return error("METHOD_NOT_ALLOWED", 405, { Allow: "POST" });
+        if (!env.LIMITER) return error("NOT_READY", 503);
+        const authorization = req.headers.get("authorization");
+        let limitKey: string;
+        if (env.AUTH_MODE === "local") {
+          if (!env.AEGIS_TOKEN || env.AEGIS_TOKEN.length < 32)
+            return error("NOT_READY", 503);
+          if (!(await authorised(authorization, env.AEGIS_TOKEN)))
+            return error("UNAUTHORIZED", 401);
+          limitKey = "local";
+        } else {
+          if (
+            env.AUTH_MODE !== "clerk" ||
+            !env.CLERK_ISSUER ||
+            !env.CLERK_JWT_KEY
+          )
+            return error("NOT_READY", 503);
+          const userId = await clerkUser(authorization, env);
+          if (!userId) return error("UNAUTHORIZED", 401);
+          if (
+            isStatus &&
+            !env.CLERK_ADMIN_IDS?.split(",").some((id) => id.trim() === userId)
+          )
+            return error("FORBIDDEN", 403);
+          limitKey = "clerk:" + userId;
+        }
+        if (!(await env.LIMITER.limit({ key: limitKey })).success)
           return error("RATE_LIMITED", 429, { "Retry-After": "60" });
+        if (isStatus) {
+          const [database, radarInfo, quotas] = await Promise.all([
+            getThreatDbHealth(env.THREAT_DB),
+            radarMetadata(env),
+            (async () => {
+              if (!env.PROVIDER_BUDGET) return null;
+              try {
+                const budget = env.PROVIDER_BUDGET.get(
+                  env.PROVIDER_BUDGET.idFromName("aegis-quotas-v1"),
+                );
+                const res = await budget.fetch(
+                  "https://budget.internal/status",
+                );
+                return res.ok ? await res.json() : null;
+              } catch {
+                return null;
+              }
+            })(),
+          ]);
+          const coverage = feedHealth(
+            enabledFeeds(env),
+            database.feeds,
+            Date.now(),
+          );
+          const issues: string[] = [];
+          if (!env.GOOGLE_API_KEY?.trim()) issues.push("GOOGLE_NOT_CONFIGURED");
+          if (!database.healthy && (database.configured || coverage.length))
+            issues.push("THREAT_DB_UNAVAILABLE");
+          if (coverage.some((feed) => !feed.fresh))
+            issues.push("THREAT_FEEDS_UNAVAILABLE");
+          if (coverage.some((feed) => feed.failed))
+            issues.push("THREAT_FEED_REFRESH_FAILED");
+          if (env.RADAR_TOKEN && !radarInfo.fresh)
+            issues.push("RADAR_UNAVAILABLE");
+          if (
+            (env.PROVIDER_BUDGET || env.INTEL_TOKEN || env.SCANNER_TOKEN) &&
+            !quotas
+          )
+            issues.push("BUDGET_UNAVAILABLE");
+          return json({
+            status: issues.length ? "degraded" : "ok",
+            issues,
+            database: { ...database, coverage },
+            radar: radarInfo,
+            quotas,
+          });
+        }
         if (
           req.headers
             .get("content-type")
@@ -226,11 +396,32 @@ export function createWorker(send: Transport) {
           return error("JSON_REQUIRED", 415);
         let data: unknown;
         try {
-          data = await readJson(req, 1024);
+          data = await readJson(req, isUrlIntel || isScan ? 4096 : 1024);
         } catch (e) {
           return e instanceof BodyTooLarge
             ? error("TOO_LARGE", 413)
             : error("INVALID_JSON", 400);
+        }
+        if (isThreatHashes) {
+          const prefixes = parsePrefixes(data);
+          if (!prefixes) return error("INVALID_PREFIXES", 400);
+          if (!env.THREAT_DB) return error("PROVIDER_NOT_CONFIGURED", 503);
+          try {
+            const result = await lookupThreatPrefixes(
+              env.THREAT_DB,
+              prefixes,
+              Date.now(),
+              enabledFeeds(env),
+            );
+            return json(result, result.error ? 503 : 200);
+          } catch {
+            return error("PROVIDER_UNAVAILABLE", 502);
+          }
+        }
+        if (isUrlIntel) {
+          const urlInput = parseUrlIntelInput(data);
+          if (!urlInput) return error("INVALID_INPUT", 400);
+          return await checkUrlIntel(urlInput, env, send);
         }
         if (isUrlLookup) {
           const prefixes = parsePrefixes(data);
@@ -290,6 +481,10 @@ export function createWorker(send: Transport) {
             ENABLE_DNS: selected.has("dns") ? env.ENABLE_DNS : "false",
             RADAR_TOKEN: selected.has("radar") ? env.RADAR_TOKEN : undefined,
             INTEL_TOKEN: selected.has("intel") ? env.INTEL_TOKEN : undefined,
+            THREAT_DB: selected.has("threatdb") ? env.THREAT_DB : undefined,
+            ABUSECH_AUTH_KEY: selected.has("threatdb")
+              ? env.ABUSECH_AUTH_KEY
+              : undefined,
             // Keep Radar's KV binding, but use fresh Google evidence on each test.
             CACHE_SECRET: undefined,
           };

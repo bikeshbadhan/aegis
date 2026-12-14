@@ -210,6 +210,7 @@ test("HTTP destinations get a warning even when reputation is clear", async () =
 test("shared prefix cache excludes raw names, supports cold starts, discards stale results", async () => {
   const map = new Map();
   const config = {
+    ENABLE_GOOGLE_KV: "true",
     CACHE_SECRET: "x".repeat(32),
     REPUTATION: {
       get: async (k) => map.get(k),
@@ -243,6 +244,7 @@ test("KV outage leaves live lookup functional", async () => {
     throw Error();
   };
   const { run } = setup(clear, {
+    ENABLE_GOOGLE_KV: "true",
     CACHE_SECRET: "k".repeat(32),
     REPUTATION: { get: failure, put: failure },
   });

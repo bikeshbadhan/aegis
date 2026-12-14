@@ -35,8 +35,8 @@ const controller = setup(
     if (url.includes("/v2/scan")) return Response.json({ uuid: fakeId });
     if (url.includes("/v2/result/"))
       return Response.json({
-        task: { uuid: fakeId, url: "https://example.org/" },
-        verdicts: { overall: { malicious: true } },
+        task: { uuid: fakeId, url: "https://example.org/", success: true },
+        verdicts: { overall: { hasVerdicts: true, malicious: true } },
       });
     if (url.includes("/intel/domain"))
       return Response.json({

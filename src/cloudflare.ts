@@ -7,6 +7,23 @@ const cf = "https://api.cloudflare.com/client/v4/";
 const radarKey = "radar:popular:v2";
 const maxAge = 48 * 3600 * 1000;
 
+// Cache only the public list, never the requested hostname or an in-flight
+// request from another Worker invocation. Recheck source expiry on every use.
+const radarSnapshots = new WeakMap<
+  KVNamespace,
+  { value: unknown; until: number }
+>();
+async function readRadar(kv: KVNamespace) {
+  const cached = radarSnapshots.get(kv);
+  if (cached && cached.until > Date.now()) return cached.value;
+  const value: unknown = await kv.get(radarKey, "json");
+  radarSnapshots.set(kv, {
+    value,
+    until: Date.now() + (value ? 300_000 : 60_000),
+  });
+  return value;
+}
+
 // Only this job contacts Radar. No client input goes into its global ranking request.
 export async function refreshRadar(env: Env, send: Transport) {
   if (!env.REPUTATION || !env.RADAR_TOKEN) return;
@@ -38,6 +55,7 @@ export async function refreshRadar(env: Env, send: Transport) {
     JSON.stringify({ updated: Date.now(), domains: [...domains] }),
     { expirationTtl: maxAge / 1000 },
   );
+  radarSnapshots.delete(env.REPUTATION);
 }
 
 function label(host: string) {
@@ -46,7 +64,7 @@ function label(host: string) {
 export async function radar(host: string, env: Env) {
   if (!env.RADAR_TOKEN || !env.REPUTATION) return "DISABLED";
   try {
-    const data: unknown = await env.REPUTATION.get(radarKey, "json");
+    const data = await readRadar(env.REPUTATION);
     if (
       !record(data) ||
       !Array.isArray(data.domains) ||
@@ -75,6 +93,33 @@ export async function radar(host: string, env: Env) {
     return "UNLISTED";
   } catch {
     return "UNAVAILABLE";
+  }
+}
+
+export async function radarMetadata(env: Env) {
+  const configured = Boolean(env.RADAR_TOKEN && env.REPUTATION);
+  if (!configured || !env.REPUTATION)
+    return { configured, fresh: false, updatedMs: null, domainCount: 0 };
+  try {
+    const data: unknown = await env.REPUTATION.get(radarKey, "json");
+    if (
+      !record(data) ||
+      !Array.isArray(data.domains) ||
+      typeof data.updated !== "number"
+    )
+      return { configured, fresh: false, updatedMs: null, domainCount: 0 };
+    const fresh =
+      data.updated <= Date.now() &&
+      Date.now() - data.updated < maxAge &&
+      data.domains.length > 0;
+    return {
+      configured,
+      fresh,
+      updatedMs: data.updated,
+      domainCount: data.domains.length,
+    };
+  } catch {
+    return { configured, fresh: false, updatedMs: null, domainCount: 0 };
   }
 }
 
@@ -154,6 +199,28 @@ export class ProviderBudget {
   }
   async fetch(req: Request) {
     const path = new URL(req.url).pathname;
+    const month = new Date().toISOString().slice(0, 7);
+    if (req.method === "GET" && path === "/status") {
+      const [intelRow, scanRow] = await Promise.all([
+        this.state.storage.get<{ month: string; count: number; last: number }>(
+          "intel",
+        ),
+        this.state.storage.get<{ month: string; count: number; last: number }>(
+          "public",
+        ),
+      ]);
+      return Response.json({
+        month,
+        intel: {
+          used: intelRow?.month === month ? intelRow.count : 0,
+          limit: this.cap,
+        },
+        scanner: {
+          used: scanRow?.month === month ? scanRow.count : 0,
+          limit: this.scanCap,
+        },
+      });
+    }
     if (
       req.method !== "POST" ||
       !["/reserve", "/submit", "/poll"].includes(path)
@@ -161,7 +228,6 @@ export class ProviderBudget {
       return new Response(null, { status: 400 });
     const scan = path !== "/reserve";
     const key = scan ? "public" : "intel";
-    const month = new Date().toISOString().slice(0, 7);
     const ok = await this.state.storage.transaction(async (tx) => {
       const current = await tx.get<{
         month: string;
@@ -179,6 +245,62 @@ export class ProviderBudget {
   }
 }
 
+type IntelReservation =
+  | { ok: true; token: string; accountId: string }
+  | { ok: false; result: { status: string; diagnostic?: string } };
+
+async function reserveIntelSlot(env: Env): Promise<IntelReservation> {
+  const unavailable = (diagnostic: string) => ({
+    ok: false as const,
+    result: { status: "UNAVAILABLE", diagnostic },
+  });
+  if (!env.INTEL_TOKEN) return { ok: false, result: { status: "DISABLED" } };
+  if (!env.INTEL_ACCOUNT_ID || !/^[a-f0-9]{32}$/i.test(env.INTEL_ACCOUNT_ID))
+    return unavailable("INVALID_ACCOUNT");
+  if (!env.PROVIDER_BUDGET) return unavailable("NO_BUDGET_BINDING");
+  try {
+    const ns = env.PROVIDER_BUDGET;
+    const budget = ns.get(ns.idFromName("aegis-quotas-v1"));
+    const permit = await budget.fetch("https://budget.internal/reserve", {
+      method: "POST",
+    });
+    if (permit.status === 429)
+      return {
+        ok: false,
+        result: { status: "LIMIT_REACHED", diagnostic: "LOCAL_LIMIT" },
+      };
+    if (permit.status !== 204) return unavailable("BUDGET_ERROR");
+  } catch {
+    return unavailable("BUDGET_ERROR");
+  }
+  return {
+    ok: true,
+    token: env.INTEL_TOKEN,
+    accountId: env.INTEL_ACCOUNT_ID,
+  };
+}
+
+function parseRiskNames(list: unknown[]) {
+  return list.map((item) => {
+    if (!record(item) || typeof item.name !== "string" || !item.name.trim())
+      throw new IntelFailure("INVALID_RISK_LIST");
+    return item.name.trim().toLowerCase();
+  });
+}
+
+function classifyRisks(direct: unknown, inherited: unknown = []) {
+  if ((direct != null && !Array.isArray(direct)) || !Array.isArray(inherited))
+    throw new IntelFailure("INVALID_RISK_LIST");
+  const risks = parseRiskNames(direct ?? []);
+  if (risks.includes("phishing")) return "PHISHING" as const;
+  if (risks.includes("malware")) return "MALWARE" as const;
+  if (risks.length || parseRiskNames(inherited).length)
+    return "OTHER_RISK" as const;
+  return direct == null
+    ? ("NO_CLASSIFICATION" as const)
+    : ("NO_MATCH" as const);
+}
+
 export async function intelligence(
   host: string,
   env: Env,
@@ -191,25 +313,10 @@ export async function intelligence(
   });
   if (!env.INTEL_TOKEN) return { status: "DISABLED" };
   if (!eligible) return { status: "SKIPPED" };
-  if (!env.INTEL_ACCOUNT_ID || !/^[a-f0-9]{32}$/i.test(env.INTEL_ACCOUNT_ID))
-    return unavailable("INVALID_ACCOUNT");
-  if (!env.PROVIDER_BUDGET) return unavailable("NO_BUDGET_BINDING");
+  const slot = await reserveIntelSlot(env);
+  if (!slot.ok) return slot.result;
   try {
-    const ns = env.PROVIDER_BUDGET;
-    const budget = ns.get(ns.idFromName("aegis-quotas-v1"));
-    const permit = await budget.fetch("https://budget.internal/reserve", {
-      method: "POST",
-    });
-    if (permit.status === 429)
-      return { status: "LIMIT_REACHED", diagnostic: "LOCAL_LIMIT" };
-    if (permit.status !== 204) return unavailable("BUDGET_ERROR");
-  } catch {
-    return unavailable("BUDGET_ERROR");
-  }
-  try {
-    const api = new URL(
-      cf + "accounts/" + env.INTEL_ACCOUNT_ID + "/intel/domain",
-    );
+    const api = new URL(cf + "accounts/" + slot.accountId + "/intel/domain");
     api.searchParams.set("domain", host);
     api.searchParams.set("skip_dns", "true");
     api.searchParams.set("skip_ranking", "true");
@@ -218,7 +325,7 @@ export async function intelligence(
       api.href,
       {
         method: "GET",
-        headers: { Authorization: "Bearer " + env.INTEL_TOKEN },
+        headers: { Authorization: "Bearer " + slot.token },
       },
       env.LOCAL_PROVIDER_TESTING === "true" ? "intel" : false,
     );
@@ -229,27 +336,93 @@ export async function intelligence(
       return unavailable("DOMAIN_MISMATCH");
     // Cloudflare marks both lists optional. Missing direct evidence is
     // different from an explicit empty list, and inherited risks still apply.
-    const direct = data.result.risk_types;
-    const inherited = data.result.inherited_risk_types ?? [];
-    if ((direct != null && !Array.isArray(direct)) || !Array.isArray(inherited))
-      return unavailable("INVALID_RISK_LIST");
-    const names = (list: unknown[]) =>
-      list.map((item) => {
-        if (!record(item) || typeof item.name !== "string" || !item.name.trim())
-          throw new IntelFailure("INVALID_RISK_LIST");
-        return item.name.trim().toLowerCase();
-      });
+    const status = classifyRisks(
+      data.result.risk_types,
+      data.result.inherited_risk_types ?? [],
+    );
     const score = data.result.risk_score;
     const riskScore =
       typeof score === "number" && score >= 0 && score <= 1 ? score : undefined;
-    const risks = names(direct ?? []);
-    if (risks.includes("phishing")) return { status: "PHISHING", riskScore };
-    if (risks.includes("malware")) return { status: "MALWARE", riskScore };
-    if (risks.length || names(inherited).length)
-      return { status: "OTHER_RISK", riskScore };
+    return { status, riskScore };
+  } catch (error) {
+    return unavailable(
+      error instanceof IntelFailure ? error.diagnostic : "LOOKUP_ERROR",
+    );
+  }
+}
+
+function nonEmptyString(raw: unknown): string | null {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+export async function urlIntelligence(
+  targetUrl: string,
+  host: string,
+  env: Env,
+  send: Transport,
+) {
+  const unavailable = (diagnostic: string) => ({
+    status: "UNAVAILABLE",
+    diagnostic,
+  });
+  const slot = await reserveIntelSlot(env);
+  if (!slot.ok) return slot.result;
+  try {
+    const api = new URL(cf + "accounts/" + slot.accountId + "/intel/url");
+    api.searchParams.set("url", targetUrl);
+    const data = await request(
+      send,
+      api.href,
+      {
+        method: "GET",
+        headers: { Authorization: "Bearer " + slot.token },
+      },
+      env.LOCAL_PROVIDER_TESTING === "true" ? "intel" : false,
+    );
+    if (!record(data) || data.success !== true)
+      return unavailable("API_ERROR" + intelErrorCode(data));
+    if (!record(data.result)) return unavailable("NO_RESULT");
+    if (Object.keys(data.result).length === 0)
+      return { status: "NO_CLASSIFICATION" };
+    const rawHost = nonEmptyString(data.result.hostname);
+    const rawFullUrl = data.result.full_url ?? data.result.url;
+    if (rawFullUrl != null && rawFullUrl !== "") {
+      if (typeof rawFullUrl !== "string") return unavailable("URL_MISMATCH");
+      const echoedUrl = new URL(
+        /^https?:\/\//i.test(rawFullUrl)
+          ? rawFullUrl
+          : new URL(targetUrl).protocol + "//" + rawFullUrl,
+      );
+      if (echoedUrl.hostname !== host) return unavailable("DOMAIN_MISMATCH");
+      if (echoedUrl.href !== targetUrl) return unavailable("URL_MISMATCH");
+      // When full_url confirms the exact hostname, tolerate Cloudflare rolling up
+      // `hostname` to a parent/apex domain (e.g., appspot.com).
+      if (rawHost) {
+        const echoed = hostname(rawHost);
+        if (!echoed || (echoed !== host && !host.endsWith("." + echoed)))
+          return unavailable("DOMAIN_MISMATCH");
+      }
+    } else if (rawHost) {
+      if (hostname(rawHost) !== host) return unavailable("DOMAIN_MISMATCH");
+    } else if (data.result.risk_type == null) {
+      return { status: "NO_CLASSIFICATION" };
+    } else {
+      return unavailable("DOMAIN_MISMATCH");
+    }
+    // URL Intelligence uses singular `risk_type`, whereas Domain Intelligence uses `risk_types`.
+    const status = classifyRisks(data.result.risk_type);
+    const categories = Array.isArray(data.result.content_categories)
+      ? data.result.content_categories
+          .filter(
+            (item) =>
+              record(item) && typeof item.name === "string" && item.name.trim(),
+          )
+          .map((item) => (item.name as string).trim().slice(0, 64))
+          .slice(0, 10)
+      : [];
     return {
-      status: direct == null ? "NO_CLASSIFICATION" : "NO_MATCH",
-      riskScore,
+      status,
+      ...(categories.length ? { contentCategories: categories } : {}),
     };
   } catch (error) {
     return unavailable(

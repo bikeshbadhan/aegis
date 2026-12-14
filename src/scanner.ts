@@ -1,5 +1,5 @@
 import { parse } from "tldts";
-import { hostname, isShortener, readJson } from "./input.ts";
+import { hostname, isShortener, parsePublicUrl, readJson } from "./input.ts";
 import { record } from "./providers.ts";
 import type { Env, Transport } from "./providers.ts";
 
@@ -16,8 +16,9 @@ const text = new TextEncoder();
 async function sign(
   id: string,
   expiry: string,
-  domain: string,
+  target: string,
   secret: string,
+  tag: "scan-v1" | "scan-url-v1" = "scan-v1",
 ) {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -29,15 +30,15 @@ async function sign(
   const mac = await crypto.subtle.sign(
     "HMAC",
     key,
-    text.encode(JSON.stringify(["scan-v1", id, expiry, domain])),
+    text.encode(JSON.stringify([tag, id, expiry, target])),
   );
   return [...new Uint8Array(mac)]
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
 
-// No URL from a client is forwarded. Require explicit public disclosure and only
-// construct an HTTPS root for the exact registrable domain shown in the prompt.
+// Require explicit public disclosure. Supports registrable domain roots by default
+// and explicit opt-in full-URL scans when `scanFullUrl: true` is supplied.
 export async function scan(
   input: unknown,
   poll: boolean,
@@ -45,18 +46,47 @@ export async function scan(
   send: Transport,
 ) {
   const bad = () => fail(400, "INVALID_PUBLIC_SCAN");
-  if (!record(input) || Object.keys(input).length !== (poll ? 2 : 3))
-    return bad();
-  const domain = hostname(input.domain);
-  if (
-    !domain ||
-    parse(domain, { allowPrivateDomains: true }).domain !== domain ||
-    parse(domain, { allowPrivateDomains: true }).isPrivate ||
-    isShortener(domain)
-  )
-    return bad();
-  if (!poll && (input.userInitiated !== true || input.publishPublicly !== true))
-    return bad();
+  if (!record(input)) return bad();
+  const keys = Object.keys(input);
+  const isUrlMode = "url" in input;
+  let domain = "";
+  let targetUrl = "";
+  let signTarget = "";
+  let signTag: "scan-v1" | "scan-url-v1" = "scan-v1";
+  if (isUrlMode) {
+    if (keys.length !== (poll ? 2 : 4)) return bad();
+    const parsed = parsePublicUrl(input.url);
+    if (!parsed || isShortener(parsed.host)) return bad();
+    if (
+      !poll &&
+      (input.userInitiated !== true ||
+        input.publishPublicly !== true ||
+        input.scanFullUrl !== true)
+    )
+      return bad();
+    domain = parsed.host;
+    targetUrl = parsed.url;
+    signTarget = parsed.url;
+    signTag = "scan-url-v1";
+  } else {
+    if (keys.length !== (poll ? 2 : 3)) return bad();
+    const checked = hostname(input.domain);
+    if (
+      !checked ||
+      parse(checked, { allowPrivateDomains: true }).domain !== checked ||
+      parse(checked, { allowPrivateDomains: true }).isPrivate ||
+      isShortener(checked)
+    )
+      return bad();
+    if (
+      !poll &&
+      (input.userInitiated !== true || input.publishPublicly !== true)
+    )
+      return bad();
+    domain = checked;
+    targetUrl = "https://" + checked + "/";
+    signTarget = checked;
+  }
   const token = env.SCANNER_TOKEN;
   const account = env.SCANNER_ACCOUNT_ID;
   const ns = env.PROVIDER_BUDGET;
@@ -75,7 +105,7 @@ export async function scan(
       !expiry ||
       !/^\d{13}$/.test(expiry) ||
       Number(expiry) <= Date.now() ||
-      signature !== (await sign(scanId, expiry, domain, token))
+      signature !== (await sign(scanId, expiry, signTarget, token, signTag))
     )
       return bad();
     id = scanId;
@@ -91,7 +121,6 @@ export async function scan(
     "https://api.cloudflare.com/client/v4/accounts/" +
     account +
     "/urlscanner/v2/";
-  const root = "https://" + domain + "/";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
   try {
@@ -106,7 +135,7 @@ export async function scan(
       },
       ...(poll
         ? {}
-        : { body: JSON.stringify({ url: root, visibility: "Public" }) }),
+        : { body: JSON.stringify({ url: targetUrl, visibility: "Public" }) }),
     });
     if (response.status === 429) return fail(429, "SCANNER_RATE_LIMITED");
     if (poll && [404, 202].includes(response.status)) return pending(ticket);
@@ -117,26 +146,41 @@ export async function scan(
       if (typeof data.uuid !== "string" || !uuid.test(data.uuid)) throw Error();
       const expiry = String(Date.now() + 600000);
       return pending(
-        [data.uuid, expiry, await sign(data.uuid, expiry, domain, token)].join(
-          ".",
-        ),
+        [
+          data.uuid,
+          expiry,
+          await sign(data.uuid, expiry, signTarget, token, signTag),
+        ].join("."),
       );
     }
     if (
       !record(data.task) ||
       data.task.uuid !== id ||
-      data.task.url !== root ||
+      data.task.url !== targetUrl
+    )
+      throw Error();
+    if (
+      typeof data.task.status === "string" &&
+      ["Queued", "InProgress", "InPostProcessing"].includes(data.task.status)
+    )
+      return pending(ticket);
+    if (typeof data.task.success !== "boolean") throw Error();
+    if (!data.task.success) return fail(502, "SCAN_FAILED");
+    if (
       !record(data.verdicts) ||
       !record(data.verdicts.overall) ||
+      typeof data.verdicts.overall.hasVerdicts !== "boolean" ||
       typeof data.verdicts.overall.malicious !== "boolean"
     )
       throw Error();
+    if (!data.verdicts.overall.hasVerdicts)
+      return fail(502, "SCAN_INCONCLUSIVE");
     const malicious = data.verdicts.overall.malicious;
     return {
       status: 200,
       body: {
         status: "COMPLETE",
-        scope: "PUBLIC_ROOT_ONLY",
+        scope: isUrlMode ? "PUBLIC_URL" : "PUBLIC_ROOT_ONLY",
         domain,
         visibility: "PUBLIC",
         signal: malicious ? "MALICIOUS" : "NO_MATCH",

@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: AEGIS host and URL reputation service
   version: 0.2.0
-  description: Submit hostnames, URL hash prefixes or explicitly requested Bitly codes. Never send messages or raw URLs.
+  description: Submit hostnames, URL hash prefixes or explicitly requested Bitly codes. Keep messages on the device. Only explicit URL Intelligence and public scan requests accept full URLs.
 servers:
   - url: http://127.0.0.1:8787
 paths:
@@ -20,11 +20,63 @@ paths:
                 properties:
                   status: {const: ok}
                   version: {const: 1}
+  /v1/status:
+    get:
+      operationId: getOperationalStatus
+      security:
+        - sessionToken: []
+      description: Requires a configured operator ID on the hosted Worker. Returns local configuration issues, D1 health, feed freshness, Radar KV freshness and quota usage. Does not probe external providers. Inspect status and issues even on HTTP 200.
+      responses:
+        '200':
+          description: Aggregate service status without credentials or browsing history.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, issues, database, radar, quotas]
+                properties:
+                  status: {enum: [ok, degraded]}
+                  issues:
+                    type: array
+                    items:
+                      enum: [GOOGLE_NOT_CONFIGURED, THREAT_DB_UNAVAILABLE, THREAT_FEEDS_UNAVAILABLE, THREAT_FEED_REFRESH_FAILED, RADAR_UNAVAILABLE, BUDGET_UNAVAILABLE]
+                  database:
+                    type: object
+                    required: [configured, healthy, totalIndicators, feeds, coverage]
+                    properties:
+                      configured: {type: boolean}
+                      healthy: {type: boolean}
+                      totalIndicators: {type: integer, minimum: 0}
+                      feeds:
+                        type: array
+                        items:
+                          type: object
+                          required: [source, lastAttemptMs, lastSuccessMs, status, indicatorCount, errorCode]
+                          properties:
+                            source: {type: string}
+                            lastAttemptMs: {type: integer}
+                            lastSuccessMs: {type: [integer, 'null']}
+                            status: {enum: [ok, error, disabled]}
+                            indicatorCount: {type: integer, minimum: 0}
+                            errorCode: {type: [string, 'null']}
+                      coverage:
+                        type: array
+                        items:
+                          type: object
+                          required: [source, fresh, freshUntilMs, failed]
+                          properties:
+                            source: {enum: [urlhaus, threatfox, openphish, phishtank]}
+                            fresh: {type: boolean}
+                            freshUntilMs: {type: integer, description: Unix milliseconds or zero without a usable snapshot}
+                            failed: {type: boolean, description: Latest refresh attempt failed}
+                  radar: {type: object}
+                  quotas: {type: [object, 'null']}
+        default: {$ref: '#/components/responses/Error'}
   /v1/check:
     post:
       operationId: checkHost
       security:
-        - teamToken: []
+        - sessionToken: []
       description: Max 1024 UTF-8 bytes. No query parameters. No full URLs. Every result still requires local checks.
       requestBody:
         required: true
@@ -64,7 +116,7 @@ paths:
         '413': {$ref: '#/components/responses/Error'}
         '415': {$ref: '#/components/responses/Error'}
         '429':
-          description: Team budget exhausted at this location. Wait before retrying.
+          description: User budget exhausted at this location. Wait before retrying.
           headers:
             Retry-After:
               schema: {type: integer}
@@ -76,7 +128,7 @@ paths:
     post:
       operationId: lookupUrlHashes
       security:
-        - teamToken: []
+        - sessionToken: []
       description: Send only four-byte SHA-256 prefixes of Safe Browsing URL expressions. Maximum 1024 bytes. Compare candidate digests on the client. A prefix alone cannot establish a match.
       requestBody:
         required: true
@@ -115,12 +167,12 @@ paths:
                         full: {type: string, contentEncoding: base64, minLength: 44, maxLength: 44}
                         threat: {enum: [MALWARE, SOCIAL_ENGINEERING, UNWANTED_SOFTWARE, POTENTIALLY_HARMFUL_APPLICATION]}
         default: {$ref: '#/components/responses/Error'}
-  /v1/public-scan:
+  /v1/threat-hashes:
     post:
-      operationId: requestPublicRootScan
-      description: Publish an HTTPS registrable-domain root to Cloudflare after explicit confirmation. Never call in a background intake flow. Do not retry a failed submission automatically.
+      operationId: lookupThreatDatabaseHashes
       security:
-        - teamToken: []
+        - sessionToken: []
+      description: Query the local D1 threat intelligence database using four-byte SHA-256 prefixes of Safe Browsing URL expressions. No raw URL leaves the client.
       requestBody:
         required: true
         content:
@@ -128,35 +180,139 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [domain, userInitiated, publishPublicly]
+              required: [prefixes]
               properties:
-                domain: {type: string, maxLength: 253}
+                prefixes:
+                  type: array
+                  minItems: 1
+                  maxItems: 30
+                  uniqueItems: true
+                  items: {type: string, pattern: '^[A-Za-z0-9+/]{5}[AQgw]==$'}
+      responses:
+        '200':
+          description: Candidate full digests matching stored threat feed indicators.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, prefixCount, matches, ttlSeconds]
+                properties:
+                  scope: {const: THREAT_DB_HASHES}
+                  prefixCount: {type: integer, minimum: 1, maximum: 30}
+                  ttlSeconds: {type: integer, minimum: 0, maximum: 900}
+                  matches:
+                    type: array
+                    maxItems: 1024
+                    items:
+                      type: object
+                      required: [full, threat, source]
+                      properties:
+                        full: {type: string, contentEncoding: base64, minLength: 44, maxLength: 44}
+                        threat: {enum: [MALWARE, SOCIAL_ENGINEERING, UNWANTED_SOFTWARE]}
+                        source: {enum: [urlhaus, threatfox, openphish, phishtank, internal]}
+        '503':
+          description: Missing database or incomplete feed coverage. THREAT_FEEDS_UNAVAILABLE can include unexpired candidates with zero TTL. An exact match can block. Otherwise hold navigation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/url-intel:
+    post:
+      operationId: checkUrlIntelligence
+      security:
+        - sessionToken: []
+      description: Optional explicit-consent lookup using Cloudflare URL Intelligence. Transmits the full URL (fragments stripped) to Cloudflare and shares the monthly Threat Intelligence quota.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [url, userInitiated, sendFullUrl]
+              properties:
+                url: {type: string, format: uri, maxLength: 2048}
                 userInitiated: {const: true}
-                publishPublicly: {const: true}
+                sendFullUrl: {const: true}
+      responses:
+        '200':
+          description: URL Intelligence verdict. A negative or unclassified response still requires Google Safe Browsing for clearance.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, domain, verdict, action, reasons, reputation, ttlSeconds]
+                properties:
+                  scope: {enum: [URL_INTEL, UNRESOLVED]}
+                  domain: {type: string}
+                  verdict: {enum: [SUSPICIOUS, HIGH_RISK, UNABLE_TO_VERIFY]}
+                  action: {enum: [WARN, BLOCK, HOLD]}
+                  reasons: {type: array, items: {type: string}}
+                  reputation: {enum: [MATCH, NO_MATCH, UNAVAILABLE, NOT_CHECKED]}
+                  ttlSeconds: {const: 0}
+                  evidence:
+                    type: object
+                    properties:
+                      urlIntel: {enum: [DISABLED, UNAVAILABLE, LIMIT_REACHED, PHISHING, MALWARE, OTHER_RISK, NO_CLASSIFICATION, NO_MATCH]}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/public-scan:
+    post:
+      operationId: requestPublicRootScan
+      description: Publish an HTTPS registrable-domain root or separately confirmed full URL to Cloudflare. Never call in a background intake flow. Do not retry a failed submission automatically.
+      security:
+        - sessionToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [domain, userInitiated, publishPublicly]
+                  properties:
+                    domain: {type: string, maxLength: 253}
+                    userInitiated: {const: true}
+                    publishPublicly: {const: true}
+                - type: object
+                  additionalProperties: false
+                  required: [url, userInitiated, publishPublicly, scanFullUrl]
+                  properties:
+                    url: {type: string, format: uri, maxLength: 2048}
+                    userInitiated: {const: true}
+                    publishPublicly: {const: true}
+                    scanFullUrl: {const: true}
       responses:
         '202': {$ref: '#/components/responses/Pending'}
         default: {$ref: '#/components/responses/Error'}
   /v1/public-scan/result:
     post:
       operationId: getPublicRootScan
-      description: Poll every 20 seconds for up to ten minutes with the same domain and signed ticket.
+      description: Poll every 20 seconds for up to ten minutes with the same domain/url and signed ticket.
       security:
-        - teamToken: []
+        - sessionToken: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [domain, ticket]
-              properties:
-                domain: {type: string, maxLength: 253}
-                ticket: {type: string}
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [domain, ticket]
+                  properties:
+                    domain: {type: string, maxLength: 253}
+                    ticket: {type: string}
+                - type: object
+                  additionalProperties: false
+                  required: [url, ticket]
+                  properties:
+                    url: {type: string, format: uri, maxLength: 2048}
+                    ticket: {type: string}
       responses:
         '202': {$ref: '#/components/responses/Pending'}
         '200':
-          description: Public root evidence only. A negative result never approves a full URL.
+          description: Public scan evidence. A negative result never approves other paths or future redirects.
           content:
             application/json:
               schema:
@@ -164,7 +320,7 @@ paths:
                 required: [status, scope, visibility, domain, signal, action]
                 properties:
                   status: {const: COMPLETE}
-                  scope: {const: PUBLIC_ROOT_ONLY}
+                  scope: {enum: [PUBLIC_ROOT_ONLY, PUBLIC_URL]}
                   domain: {type: string}
                   visibility: {const: PUBLIC}
                   signal: {enum: [MALICIOUS, NO_MATCH]}
@@ -172,10 +328,11 @@ paths:
         default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
-    teamToken:
+    sessionToken:
       type: http
       scheme: bearer
-      description: Private prototype only. Never distribute a shared credential in an APK.
+      bearerFormat: JWT
+      description: Hosted requests require an AEGIS Clerk session token. The local emulator uses AEGIS_TOKEN.
   responses:
     Pending:
       description: Wait and poll. The scan ticket must stay on the device.
@@ -226,6 +383,7 @@ components:
             intel:
               description: NO_CLASSIFICATION means the lookup succeeded without a direct risk list. NO_MATCH requires an explicit empty list and no inherited risk.
               enum: [DISABLED, SKIPPED, UNAVAILABLE, LIMIT_REACHED, PHISHING, MALWARE, OTHER_RISK, NO_CLASSIFICATION, NO_MATCH]
+            threatdb: {enum: [DISABLED, UNAVAILABLE, MATCH, NO_MATCH]}
         attribution:
           type: object
           required: [label, url]

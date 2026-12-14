@@ -1,7 +1,19 @@
 import { parse } from "tldts";
 
 export type Input =
-  { domain: string } | { bitlyCode: string; userInitiated: true };
+  | { domain: string }
+  | { bitlyCode: string; userInitiated: true };
+
+export type PublicUrl = {
+  url: string;
+  host: string;
+  http: boolean;
+};
+
+export type UrlIntelInput = PublicUrl & {
+  userInitiated: true;
+  sendFullUrl: true;
+};
 
 export function hostname(raw: unknown): string | null {
   if (
@@ -43,6 +55,53 @@ export function parseInput(data: unknown): Input | null {
     return { bitlyCode: obj.bitlyCode, userInitiated: true };
   }
   return null;
+}
+
+export function parsePublicUrl(raw: unknown): PublicUrl | null {
+  if (
+    typeof raw !== "string" ||
+    !raw ||
+    raw.length > 2048 ||
+    !/^https?:\/\/[^/?#]+/i.test(raw) ||
+    /[\x00-\x20\x7f\\]/.test(raw)
+  )
+    return null;
+  const authority = raw.split("://")[1]?.split(/[/?#]/)[0] ?? "";
+  if (authority.includes("@")) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.port) return null;
+  const host = hostname(parsed.hostname);
+  if (!host) return null;
+  // Strip fragments locally so client-side anchors or OAuth tokens never leave AEGIS.
+  parsed.hash = "";
+  return {
+    url: parsed.href,
+    host,
+    http: parsed.protocol === "http:",
+  };
+}
+
+export function parseUrlIntelInput(data: unknown): UrlIntelInput | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const obj = data as Record<string, unknown>;
+  if (
+    Object.keys(obj).length !== 3 ||
+    obj.userInitiated !== true ||
+    obj.sendFullUrl !== true
+  )
+    return null;
+  const parsed = parsePublicUrl(obj.url);
+  if (!parsed) return null;
+  return {
+    ...parsed,
+    userInitiated: true,
+    sendFullUrl: true,
+  };
 }
 
 export class BodyTooLarge extends Error {}

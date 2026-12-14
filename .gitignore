@@ -2,6 +2,8 @@
 .dev.vars*
 .env*
 .npmrc
+.backboard/
+.codex/
 
 # Local testing console and all its assets
 /ui/

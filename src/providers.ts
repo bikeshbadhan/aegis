@@ -3,6 +3,11 @@ import { hostname, readBytes, readJson } from "./input.ts";
 
 export type Transport = (url: string, init: RequestInit) => Promise<Response>;
 export interface Env {
+  AUTH_MODE?: string;
+  CLERK_JWT_KEY?: string;
+  CLERK_ISSUER?: string;
+  CLERK_AUTHORIZED_PARTY?: string;
+  CLERK_ADMIN_IDS?: string;
   AEGIS_TOKEN?: string;
   GOOGLE_API_KEY?: string;
   LOCAL_GOOGLE_DIAGNOSTICS?: string;
@@ -11,6 +16,7 @@ export interface Env {
   LIMITER: RateLimit;
   REPUTATION?: KVNamespace;
   CACHE_SECRET?: string;
+  ENABLE_GOOGLE_KV?: string;
   SCANNER_TOKEN?: string;
   SCANNER_ACCOUNT_ID?: string;
   SCAN_MONTHLY_LIMIT?: string;
@@ -20,6 +26,13 @@ export interface Env {
   INTEL_ACCOUNT_ID?: string;
   INTEL_MONTHLY_LIMIT?: string;
   PROVIDER_BUDGET?: DurableObjectNamespace;
+  THREAT_DB?: D1Database;
+  ABUSECH_AUTH_KEY?: string;
+  ENABLE_OPENPHISH?: string;
+  OPENPHISH_FEED_URL?: string;
+  ENABLE_PHISHTANK?: string;
+  PHISHTANK_APP_KEY?: string;
+  PHISHTANK_FEED_URL?: string;
 }
 
 // Only fixed categories can cross the local UI boundary. Provider messages,
@@ -368,7 +381,9 @@ export async function reputation(
 ) {
   if (!env.GOOGLE_API_KEY) return null;
   const checks = await hashes(host);
-  const kv = env.REPUTATION;
+  // Up to five independent prefix writes per cold hostname can exhaust
+  // the account-wide KV allowance. Keep the bounded memory cache by default.
+  const kv = env.ENABLE_GOOGLE_KV === "true" ? env.REPUTATION : undefined;
   const keys = new Map<string, string>();
   const results: Cache = new Map();
   const prefixes = [...new Set(checks.map((c) => c.prefix))];

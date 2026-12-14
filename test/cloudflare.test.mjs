@@ -210,8 +210,8 @@ test("asynchronous scanner only sends the root and returns a minimal verdict", a
       if (count === 1) return Response.json({ uuid });
       if (count === 2) return new Response(null, { status: 404 });
       return Response.json({
-        task: { url: "https://example.org/", uuid },
-        verdicts: { overall: { malicious } },
+        task: { url: "https://example.org/", uuid, success: true },
+        verdicts: { overall: { hasVerdicts: true, malicious } },
         secret: "PRIVATE",
       });
     }, scan);
@@ -241,8 +241,8 @@ test("forged and substituted tickets are rejected and unexpected reports fail cl
     () =>
       Response.json({
         uuid,
-        task: { url: "https://unrelated.org/", uuid },
-        verdicts: { overall: { malicious: false } },
+        task: { url: "https://unrelated.org/", uuid, success: true },
+        verdicts: { overall: { hasVerdicts: true, malicious: false } },
       }),
     scan,
   );
@@ -257,6 +257,85 @@ test("forged and substituted tickets are rejected and unexpected reports fail cl
     assert.equal((await run(change, poll)).status, 400);
   assert.equal(calls.length, 1);
   assert.equal((await run({ domain, ticket }, poll)).data.action, "HOLD");
+});
+
+test("failed, inconclusive and incomplete scanner responses hold instead of clearing", async () => {
+  for (const [payload, expectedStatus, expectedError, expectedAction] of [
+    [
+      {
+        task: { uuid, url: "https://example.org/", success: false },
+        verdicts: { overall: { hasVerdicts: false, malicious: false } },
+      },
+      502,
+      "SCAN_FAILED",
+      "HOLD",
+    ],
+    [
+      {
+        task: { uuid, url: "https://example.org/", success: false },
+        verdicts: { overall: { hasVerdicts: true, malicious: false } },
+      },
+      502,
+      "SCAN_FAILED",
+      "HOLD",
+    ],
+    [
+      {
+        task: { uuid, url: "https://example.org/", success: true },
+        verdicts: { overall: { hasVerdicts: false, malicious: false } },
+      },
+      502,
+      "SCAN_INCONCLUSIVE",
+      "HOLD",
+    ],
+    [
+      {
+        task: { uuid, url: "https://example.org/" },
+        verdicts: { overall: { malicious: false } },
+      },
+      502,
+      "SCAN_UNVERIFIED",
+      "HOLD",
+    ],
+    [
+      {
+        task: { uuid, url: "https://example.org/", success: true },
+        verdicts: { overall: { malicious: false } },
+      },
+      502,
+      "SCAN_UNVERIFIED",
+      "HOLD",
+    ],
+    [
+      {
+        task: {
+          uuid,
+          url: "https://example.org/",
+          status: "InProgress",
+        },
+        verdicts: { overall: {} },
+      },
+      202,
+      undefined,
+      "HOLD",
+    ],
+  ]) {
+    let step = 0;
+    const { run } = setup(() => {
+      step++;
+      if (step === 1) return Response.json({ uuid });
+      return Response.json(payload);
+    }, scan);
+    const queued = await run(body, submit);
+    const polled = await run(
+      { domain, ticket: queued.data.ticket },
+      poll,
+    );
+    assert.equal(polled.status, expectedStatus, JSON.stringify(payload));
+    assert.equal(polled.data.action, expectedAction, JSON.stringify(payload));
+    if (expectedError) assert.equal(polled.data.error, expectedError);
+    else assert.equal(polled.data.status, "PENDING");
+  }
 });
 
 test("Intelligence-only testing distinguishes access, quota, transport and validation failures", async () => {
@@ -387,4 +466,303 @@ test("Cloudflare optional risk lists distinguish unclassified, explicit no match
   assert.equal(data.action, "WARN");
   assert.equal(data.evidence.intel, "NO_CLASSIFICATION");
   assert(!("intelRiskScore" in data));
+});
+
+test("URL Intelligence requires explicit consent, strips fragments, and handles risk_type and shared quota", async () => {
+  const endpoint = "/v1/url-intel";
+  const valid = {
+    url: "https://example.org/uploads/malicious-file?item=1#secret-fragment",
+    userInitiated: true,
+    sendFullUrl: true,
+  };
+  {
+    const { run, calls } = setup(clear, intel);
+    for (const bad of [
+      { url: "https://example.org/a", userInitiated: true },
+      { url: "https://example.org/a", sendFullUrl: true },
+      { url: "https://example.org/a", userInitiated: false, sendFullUrl: true },
+      { ...valid, extra: true },
+      { ...valid, url: "https://user:pass@example.org/a" },
+      { ...valid, url: "https://127.0.0.1/a" },
+      { ...valid, url: "https://example.org:8443/a" },
+      { ...valid, url: "ftp://example.org/a" },
+    ]) {
+      assert.equal((await run(bad, { path: endpoint })).status, 400);
+    }
+    assert.equal(calls.length, 0);
+    const short = await run(
+      { ...valid, url: "https://bit.ly/abc" },
+      { path: endpoint },
+    );
+    assert.equal(short.data.scope, "UNRESOLVED");
+    assert.equal(short.data.action, "HOLD");
+    assert.equal(calls.length, 0);
+  }
+
+  for (const [resultPayload, expectedStatus, expectedAction, categories] of [
+    [
+      {
+        full_url: "https://example.org/uploads/malicious-file?item=1",
+        hostname: "example.org",
+        url_path: "/uploads/malicious-file",
+        risk_type: [{ id: 1, name: "Phishing" }],
+        content_categories: [{ id: 2, name: "Malicious" }],
+      },
+      "PHISHING",
+      "BLOCK",
+      ["Malicious"],
+    ],
+    [
+      {
+        full_url: "https://example.org/uploads/malicious-file?item=1",
+        hostname: "example.org",
+        risk_type: [{ name: "Malware" }],
+      },
+      "MALWARE",
+      "BLOCK",
+      undefined,
+    ],
+    [
+      {
+        hostname: "example.org",
+        risk_type: [{ name: "Spam" }],
+      },
+      "OTHER_RISK",
+      "WARN",
+      undefined,
+    ],
+    [
+      {
+        hostname: "example.org",
+        risk_type: [],
+      },
+      "NO_MATCH",
+      "HOLD",
+      undefined,
+    ],
+    [
+      {
+        hostname: "example.org",
+      },
+      "NO_CLASSIFICATION",
+      "HOLD",
+      undefined,
+    ],
+    [
+      {},
+      "NO_CLASSIFICATION",
+      "HOLD",
+      undefined,
+    ],
+    [
+      {
+        hostname: "",
+        full_url: "",
+      },
+      "NO_CLASSIFICATION",
+      "HOLD",
+      undefined,
+    ],
+    [
+      {
+        full_url: "https://sub.example.org/uploads/malicious-file?item=1",
+        hostname: "example.org",
+        risk_type: [],
+      },
+      "UNAVAILABLE",
+      "HOLD",
+      undefined,
+    ],
+    [
+      {
+        hostname: "other.org",
+        risk_type: [],
+      },
+      "UNAVAILABLE",
+      "HOLD",
+      undefined,
+    ],
+  ]) {
+    const { run, calls } = setup(
+      () => Response.json({ success: true, result: resultPayload }),
+      { ...intel, LOCAL_PROVIDER_TESTING: "true" },
+    );
+    const { status, data } = await run(valid, { path: endpoint });
+    assert.equal(status, 200);
+    assert.equal(data.scope, "URL_INTEL");
+    assert.equal(data.evidence.urlIntel, expectedStatus);
+    if (expectedStatus === "NO_CLASSIFICATION")
+      assert.deepEqual(data.reasons, ["CF_URL_INTEL_NO_CLASSIFICATION"]);
+    assert.equal(data.action, expectedAction);
+    assert.deepEqual(data.contentCategories, categories);
+    assert.equal(data.ttlSeconds, 0);
+    assert.equal(calls.length, 1);
+    const api = new URL(calls[0].url);
+    assert.equal(
+      api.pathname,
+      "/client/v4/accounts/" + intel.INTEL_ACCOUNT_ID + "/intel/url",
+    );
+    assert.equal(
+      api.searchParams.get("url"),
+      "https://example.org/uploads/malicious-file?item=1",
+    );
+    assert(!calls[0].url.includes("secret-fragment"));
+  }
+
+  for (const full_url of [
+    "https://example.org/other-path?item=1",
+    "https://example.org/uploads/malicious-file?item=2",
+    "http://example.org/uploads/malicious-file?item=1",
+  ]) {
+    const { run } = setup(
+      () => Response.json({ success: true, result: { full_url, risk_type: [{ name: "Phishing" }] } }),
+      { ...intel, LOCAL_PROVIDER_TESTING: "true" },
+    );
+    const { data } = await run(valid, { path: endpoint });
+    assert.equal(data.action, "HOLD");
+    assert.equal(data.intelDiagnostic, "URL_MISMATCH");
+    assert.equal(data.evidence.urlIntel, "UNAVAILABLE");
+  }
+
+  // Tolerate parent/apex `hostname` rollup when `full_url` confirms the exact requested host.
+  {
+    const { run } = setup(
+      () =>
+        Response.json({
+          success: true,
+          result: {
+            full_url: "https://testsafebrowsing.appspot.com/s/malware.html",
+            hostname: "appspot.com",
+            risk_type: [{ name: "Malware" }],
+          },
+        }),
+      { ...intel, LOCAL_PROVIDER_TESTING: "true" },
+    );
+    const { data } = await run(
+      {
+        url: "https://testsafebrowsing.appspot.com/s/malware.html",
+        userInitiated: true,
+        sendFullUrl: true,
+      },
+      { path: endpoint },
+    );
+    assert.equal(data.evidence.urlIntel, "MALWARE");
+    assert.equal(data.action, "BLOCK");
+  }
+
+  const limited = setup(clear, {
+    ...intel,
+    PROVIDER_BUDGET: budget(429),
+    LOCAL_PROVIDER_TESTING: "true",
+  });
+  const limRes = await limited.run(valid, { path: endpoint });
+  assert.equal(limRes.data.evidence.urlIntel, "LIMIT_REACHED");
+  assert.equal(limRes.data.intelDiagnostic, "LOCAL_LIMIT");
+  assert.equal(limRes.data.action, "HOLD");
+  assert.equal(limited.calls.length, 0);
+});
+
+test("manual full URL scanner requires explicit opt-in, strips fragments, and isolates ticket scope", async () => {
+  const fullSubmit = {
+    url: "https://sub.example.org/login?next=1#frag",
+    userInitiated: true,
+    publishPublicly: true,
+    scanFullUrl: true,
+  };
+  {
+    const { run, calls } = setup(clear, scan);
+    for (const bad of [
+      { url: fullSubmit.url, userInitiated: true, publishPublicly: true },
+      { ...fullSubmit, scanFullUrl: false },
+      { ...fullSubmit, url: "https://bit.ly/abc" },
+      { ...fullSubmit, url: "https://127.0.0.1/test" },
+    ]) {
+      assert.equal((await run(bad, submit)).status, 400);
+    }
+    assert.equal(calls.length, 0);
+  }
+  let count = 0;
+  const { run, calls } = setup(() => {
+    count++;
+    if (count === 1) return Response.json({ uuid });
+    return Response.json({
+      task: {
+        uuid,
+        url: "https://sub.example.org/login?next=1",
+        success: true,
+      },
+      verdicts: { overall: { hasVerdicts: true, malicious: true } },
+    });
+  }, scan);
+  const queued = await run(fullSubmit, submit);
+  assert.equal(queued.status, 202);
+  assert.equal(
+    JSON.parse(calls[0].init.body).url,
+    "https://sub.example.org/login?next=1",
+  );
+  // Root-only poll cannot reuse a full-URL ticket, and vice versa.
+  assert.equal(
+    (await run({ domain: "example.org", ticket: queued.data.ticket }, poll))
+      .status,
+    400,
+  );
+  const result = await run(
+    {
+      url: "https://sub.example.org/login?next=1",
+      ticket: queued.data.ticket,
+    },
+    poll,
+  );
+  assert.equal(result.status, 200);
+  assert.equal(result.data.scope, "PUBLIC_URL");
+  assert.equal(result.data.action, "BLOCK");
+  assert.equal(result.data.signal, "MALICIOUS");
+});
+
+test("authenticated /v1/status exposes D1 health, Radar freshness, and DO quota usage", async () => {
+  const { createMemoryThreatDb } = await import("./helpers.mjs");
+  const { addInternalIndicator } = await import("../src/threat-db.ts");
+  const db = createMemoryThreatDb();
+  await addInternalIndicator(db, {
+    host: "evil-status.org",
+    threatType: "MALWARE",
+  });
+  const env = {
+    THREAT_DB: db,
+    RADAR_TOKEN: "radarKey",
+    REPUTATION: {
+      get: async () => ({
+        updated: Date.now(),
+        domains: ["example.org", "cloudflare.com"],
+      }),
+    },
+    PROVIDER_BUDGET: {
+      idFromName: (v) => v,
+      get: () => ({
+        fetch: async () =>
+          Response.json({
+            month: "2026-12",
+            intel: { used: 7, limit: 60 },
+            scanner: { used: 2, limit: 100 },
+          }),
+      }),
+    },
+  };
+  const { run } = setup(clear, env);
+  assert.equal(
+    (await run(null, { method: "GET", path: "/v1/status", headers: { authorization: "Bearer bad" } }))
+      .status,
+    401,
+  );
+  const res = await run(null, { method: "GET", path: "/v1/status" });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.database.healthy, true);
+  assert.equal(res.data.database.totalIndicators, 1);
+  assert.equal(res.data.radar.fresh, true);
+  assert.equal(res.data.radar.domainCount, 2);
+  assert.deepEqual(res.data.quotas, {
+    month: "2026-12",
+    intel: { used: 7, limit: 60 },
+    scanner: { used: 2, limit: 100 },
+  });
 });
