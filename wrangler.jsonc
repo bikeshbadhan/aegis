@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "aegis-ps05",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": false },
+  "preview_urls": false,
+  "vars": { "ENABLE_DNS": "false", "INTEL_MONTHLY_LIMIT": "60", "SCAN_MONTHLY_LIMIT": "100" },
+  "triggers": { "crons": ["17 3 * * *"] },
+  "durable_objects": { "bindings": [{ "name": "PROVIDER_BUDGET", "class_name": "ProviderBudget" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProviderBudget"] }],
+  // Uncomment after creating a namespace on Workers Free.
+  // "kv_namespaces": [{ "binding": "REPUTATION", "id": "YOUR_NAMESPACE_ID" }],
+  "ratelimits": [
+    { "name": "LIMITER", "namespace_id": "50501", "simple": { "limit": 30, "period": 60 } }
+  ]
+}

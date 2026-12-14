@@ -1,0 +1,234 @@
+openapi: 3.1.0
+info:
+  title: AEGIS host and URL reputation service
+  version: 0.2.0
+  description: Submit hostnames, URL hash prefixes or explicitly requested Bitly codes. Never send messages or raw URLs.
+servers:
+  - url: http://127.0.0.1:8787
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          description: Process is running. Provider readiness is independent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version]
+                properties:
+                  status: {const: ok}
+                  version: {const: 1}
+  /v1/check:
+    post:
+      operationId: checkHost
+      security:
+        - teamToken: []
+      description: Max 1024 UTF-8 bytes. No query parameters. No full URLs. Every result still requires local checks.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [domain]
+                  properties:
+                    domain:
+                      type: string
+                      maxLength: 253
+                      pattern: '^[a-zA-Z0-9.-]+$'
+                      description: ASCII or punycode hostname under a known public suffix. Preserve subdomains.
+                - type: object
+                  additionalProperties: false
+                  required: [bitlyCode, userInitiated]
+                  properties:
+                    bitlyCode: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+                    userInitiated: {const: true}
+            examples:
+              host:
+                value: {domain: example.org}
+              bitly:
+                value: {bitlyCode: ExampleOnly, userInitiated: true}
+      responses:
+        '200':
+          description: Read verdict, scope and action before making any navigation decision.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Result'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '405': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '429':
+          description: Team budget exhausted at this location. Wait before retrying.
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/url-hashes:
+    post:
+      operationId: lookupUrlHashes
+      security:
+        - teamToken: []
+      description: Send only four-byte SHA-256 prefixes of Safe Browsing URL expressions. Maximum 1024 bytes. Compare candidate digests on the client. A prefix alone cannot establish a match.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [prefixes]
+              properties:
+                prefixes:
+                  type: array
+                  minItems: 1
+                  maxItems: 30
+                  uniqueItems: true
+                  items: {type: string, pattern: '^[A-Za-z0-9+/]{5}[AQgw]==$'}
+      responses:
+        '200':
+          description: Enforcing candidates from all requested prefixes. Check every full digest against local expressions. A negative result cannot guarantee safety.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, prefixCount, matches, ttlSeconds]
+                properties:
+                  scope: {const: URL_HASHES}
+                  prefixCount: {type: integer, minimum: 1, maximum: 30}
+                  ttlSeconds: {type: integer, minimum: 0, maximum: 900}
+                  matches:
+                    type: array
+                    maxItems: 1024
+                    items:
+                      type: object
+                      required: [full, threat]
+                      properties:
+                        full: {type: string, contentEncoding: base64, minLength: 44, maxLength: 44}
+                        threat: {enum: [MALWARE, SOCIAL_ENGINEERING, UNWANTED_SOFTWARE, POTENTIALLY_HARMFUL_APPLICATION]}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/public-scan:
+    post:
+      operationId: requestPublicRootScan
+      description: Publish an HTTPS registrable-domain root to Cloudflare after explicit confirmation. Never call in a background intake flow. Do not retry a failed submission automatically.
+      security:
+        - teamToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [domain, userInitiated, publishPublicly]
+              properties:
+                domain: {type: string, maxLength: 253}
+                userInitiated: {const: true}
+                publishPublicly: {const: true}
+      responses:
+        '202': {$ref: '#/components/responses/Pending'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/public-scan/result:
+    post:
+      operationId: getPublicRootScan
+      description: Poll every 20 seconds for up to ten minutes with the same domain and signed ticket.
+      security:
+        - teamToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [domain, ticket]
+              properties:
+                domain: {type: string, maxLength: 253}
+                ticket: {type: string}
+      responses:
+        '202': {$ref: '#/components/responses/Pending'}
+        '200':
+          description: Public root evidence only. A negative result never approves a full URL.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, scope, visibility, domain, signal, action]
+                properties:
+                  status: {const: COMPLETE}
+                  scope: {const: PUBLIC_ROOT_ONLY}
+                  domain: {type: string}
+                  visibility: {const: PUBLIC}
+                  signal: {enum: [MALICIOUS, NO_MATCH]}
+                  action: {enum: [BLOCK, CONTINUE_CHECKS]}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    teamToken:
+      type: http
+      scheme: bearer
+      description: Private prototype only. Never distribute a shared credential in an APK.
+  responses:
+    Pending:
+      description: Wait and poll. The scan ticket must stay on the device.
+      headers:
+        Retry-After:
+          schema: {type: integer}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ticket, status, visibility, action]
+            properties:
+              ticket: {type: string}
+              status: {const: PENDING}
+              visibility: {const: PUBLIC}
+              action: {const: HOLD}
+    Error:
+      description: Check failed. Hold navigation. Do not interpret an error as clearance.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    Result:
+      type: object
+      required: [scope, verdict, action, reasons, reputation, ttlSeconds]
+      properties:
+        scope: {enum: [HOST_ONLY, UNRESOLVED]}
+        domain: {type: string, description: Present for HOST_ONLY responses}
+        verdict: {enum: [LOW_RISK, SUSPICIOUS, HIGH_RISK, UNABLE_TO_VERIFY]}
+        action: {enum: [CONTINUE_CHECKS, WARN, BLOCK, HOLD]}
+        reasons:
+          type: array
+          minItems: 1
+          items: {type: string}
+        reputation: {enum: [MATCH, NO_MATCH, UNAVAILABLE, NOT_CHECKED]}
+        ttlSeconds: {type: integer, minimum: 0, maximum: 900}
+        evidence:
+          type: object
+          properties:
+            google: {enum: [MATCH, NO_MATCH, UNAVAILABLE]}
+            radar: {enum: [DISABLED, UNAVAILABLE, LISTED, UNLISTED, LOOKALIKE]}
+            dns: {enum: [DISABLED, FILTERED, INCONCLUSIVE, NO_FILTER_SIGNAL]}
+            intel:
+              description: NO_CLASSIFICATION means the lookup succeeded without a direct risk list. NO_MATCH requires an explicit empty list and no inherited risk.
+              enum: [DISABLED, SKIPPED, UNAVAILABLE, LIMIT_REACHED, PHISHING, MALWARE, OTHER_RISK, NO_CLASSIFICATION, NO_MATCH]
+        attribution:
+          type: object
+          required: [label, url]
+          properties:
+            label: {type: string}
+            url: {type: string, format: uri}

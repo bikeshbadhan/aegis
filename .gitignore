@@ -1,0 +1,18 @@
+# Local credentials, including environment-specific variants
+.dev.vars*
+.env*
+.npmrc
+
+# Local testing console and all its assets
+/ui/
+
+# Keep the root package-lock.json for reproducible installs with npm ci.
+# Ignore installed dependencies and generated output.
+node_modules/
+dist/
+.wrangler/
+coverage/
+.nyc_output/
+*.tsbuildinfo
+*.log
+.DS_Store
