@@ -2,7 +2,7 @@ import { Miniflare, Response, convertV4MiniflareOptions } from "miniflare";
 import assert from "node:assert/strict";
 import { sessionFixture } from "./session.mjs";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { migrate as applyLocalMigration } from "./d1-local.mjs";
 const {bindings,token:makeToken} = sessionFixture();
 const token = makeToken();
 const calls = [];
@@ -14,10 +14,10 @@ const mf = new Miniflare(
       {
         name: "aegis",
         modules: true,
-        scriptPath: "dist/index.js",
+        scriptPath: ".cloudflare/output/v1/workers/default/bundle/index.js",
         compatibilityDate: "2026-12-01",
         ratelimits: {
-          LIMITER: { namespace_id: "50501", simple: { limit: 13, period: 60 } },
+          LIMITER: { namespace_id: "50501", simple: { limit: 16, period: 60 } },
         },
         kvNamespaces: ["REPUTATION"],
         d1Databases: ["THREAT_DB"],
@@ -117,12 +117,7 @@ try {
     200,
   );
   const db = await mf.getD1Database("THREAT_DB", "aegis");
-  async function migrate(file) {
-    const sql = readFileSync(new URL("../migrations/" + file, import.meta.url), "utf8");
-    const statements = sql.split(";").map((s) => s.trim()).filter(Boolean);
-    await db.batch(statements.map((s) => db.prepare(s)));
-  }
-  await migrate("0001_threat_feeds.sql");
+  await applyLocalMigration(db, 0);
   const oldSchema = await mf.dispatchFetch("https://worker.example/v1/status", {
     headers: { Authorization: "Bearer " + token },
   });
@@ -133,16 +128,25 @@ try {
   assert.equal(result.ttlSeconds, 0);
   assert.equal(result.domain, "example.org");
   assert(!JSON.stringify(result).includes("sensitive"));
-  await migrate("0002_indicator_scope.sql");
+  await applyLocalMigration(db, 1);
+  await applyLocalMigration(db, 2);
   const cold = await check({ domain: "example.org" });
   assert.equal(cold.action, "HOLD");
   assert.equal(cold.ttlSeconds, 0);
-  assert.deepEqual(calls, ["api-ssl.bitly.com", "safebrowsing.googleapis.com"]);
+  assert.equal(cold.feedIssue, "PENDING");
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM feed_runs").first()).n,0);
+  assert(!calls.some(host=>host.endsWith(".abuse.ch")));
+  const manual = await check({target:"feeds"}, "/v1/refresh");
+  assert.equal(manual.feeds.urlhaus.status,"ok");
+  assert.equal(manual.feeds.threatfox.status,"ok");
+  assert.equal(manual.radar,null);
+  assert.equal((await check({domain: "example.org"})).verdict, "LOW_RISK");
+  assert.deepEqual(calls.slice().sort(), ["api-ssl.bitly.com", "safebrowsing.googleapis.com", "threatfox-api.abuse.ch", "urlhaus-api.abuse.ch"]);
   const store = await mf.getKVNamespace("REPUTATION", "aegis");
   const keys = (await store.list()).keys;
   assert.equal(keys.length, 0, "host checks should leave KV untouched");
-  const worker = await mf.getWorker("aegis");
-  await worker.scheduled({ cron: "17 3 * * *" });
+  assert.equal((await check({target:"radar"}, "/v1/refresh")).radar,"ok");
+  assert.equal(calls.filter((host) => host.endsWith(".abuse.ch")).length, 2);
   const warmed = await check({ domain: "example.org" });
   assert.equal(warmed.verdict, "LOW_RISK");
   assert.equal(warmed.evidence.radar, "UNLISTED");

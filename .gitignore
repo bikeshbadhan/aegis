@@ -1,7 +1,14 @@
 # Local credentials, including environment-specific variants
 .dev.vars*
+.worker-secrets*
 .env*
 .npmrc
+
+# Deployment secrets if copied into the project or staged under a local TMPDIR
+/bindings.json
+**/aegis-deploy-*/bindings.json
+
+# Local tooling
 .backboard/
 .codex/
 
@@ -13,6 +20,17 @@
 node_modules/
 dist/
 .wrangler/
+.cloudflare/
+
+# Local D1 / SQLite snapshots and journals outside the CLI state directories
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+
+# Test results, build caches and logs
 coverage/
 .nyc_output/
 *.tsbuildinfo

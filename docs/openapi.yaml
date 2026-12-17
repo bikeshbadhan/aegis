@@ -20,6 +20,45 @@ paths:
                 properties:
                   status: {const: ok}
                   version: {const: 1}
+  /v1/refresh:
+    post:
+      operationId: refreshThreatIntelligence
+      security:
+        - sessionToken: []
+      description: Manually refresh feeds, Radar or both. Hosted requests require a configured Clerk administrator. Respects feed cooldowns. No automatic retries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target]
+              properties:
+                target: {enum: [feeds, radar, all]}
+      responses:
+        '200':
+          description: Selected updates completed or skipped during cooldown. Unselected components are null.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [target, feeds, radar]
+                properties:
+                  target: {enum: [feeds, radar, all]}
+                  feeds:
+                    type: [object, 'null']
+                    additionalProperties:
+                      type: object
+                      properties:
+                        status: {enum: [ok, skipped, disabled, error]}
+                        count: {type: integer}
+                  radar: {enum: [ok, null]}
+        '400': {description: Exactly one valid target is required.}
+        '401': {description: Invalid or missing session.}
+        '403': {description: Administrator access required.}
+        '429': {description: Too many requests.}
+        '503': {description: A selected component is unavailable or failed. Other updates may have succeeded.}
   /v1/status:
     get:
       operationId: getOperationalStatus
@@ -198,6 +237,8 @@ paths:
                 required: [scope, prefixCount, matches, ttlSeconds]
                 properties:
                   scope: {const: THREAT_DB_HASHES}
+                  feedIssue: {enum: [PENDING, STALE, FAILED]}
+                  externalFeedsEnabled: {type: boolean, description: Whether any external feeds are configured for prefix checks. A stored match can still come from the internal list.}
                   prefixCount: {type: integer, minimum: 1, maximum: 30}
                   ttlSeconds: {type: integer, minimum: 0, maximum: 900}
                   matches:
@@ -244,6 +285,7 @@ paths:
                 required: [scope, domain, verdict, action, reasons, reputation, ttlSeconds]
                 properties:
                   scope: {enum: [URL_INTEL, UNRESOLVED]}
+                  intelDiagnostic: {type: string, description: Sanitized lookup failure category. Never includes the upstream response body.}
                   domain: {type: string}
                   verdict: {enum: [SUSPICIOUS, HIGH_RISK, UNABLE_TO_VERIFY]}
                   action: {enum: [WARN, BLOCK, HOLD]}
@@ -366,6 +408,8 @@ components:
       properties:
         scope: {enum: [HOST_ONLY, UNRESOLVED]}
         domain: {type: string, description: Present for HOST_ONLY responses}
+        feedIssue: {enum: [PENDING, STALE, FAILED]}
+        externalFeedsEnabled: {type: boolean, description: Whether an external feed is configured for host indicators. This does not certify feed size or freshness.}
         verdict: {enum: [LOW_RISK, SUSPICIOUS, HIGH_RISK, UNABLE_TO_VERIFY]}
         action: {enum: [CONTINUE_CHECKS, WARN, BLOCK, HOLD]}
         reasons:

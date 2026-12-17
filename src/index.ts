@@ -27,6 +27,7 @@ import {
 } from "./input.ts";
 import {
   expand,
+  record,
   GoogleFailure,
   reputation,
   urlCandidates,
@@ -75,6 +76,50 @@ function unresolved(reason: string) {
   });
 }
 
+async function refreshFeeds(env: Env, send: Transport) {
+  const ns = env.PROVIDER_BUDGET;
+  if (env.AUTH_MODE !== "clerk" || !ns) return refreshThreatFeeds(env, send);
+  const coordinator = ns.get(ns.idFromName("aegis-feed-refresh-v1"));
+  const response = await coordinator.fetch("https://internal/refresh-feeds", {
+    method: "POST",
+  });
+  if (!response.ok) throw Error("Feed refresh unavailable");
+  return response.json<Awaited<ReturnType<typeof refreshThreatFeeds>>>();
+}
+
+async function manualRefresh(input: unknown, env: Env, send: Transport) {
+  if (
+    !record(input) ||
+    Object.keys(input).length !== 1 ||
+    (input.target !== "feeds" &&
+      input.target !== "radar" &&
+      input.target !== "all")
+  )
+    return error("INVALID_INPUT", 400);
+  const target = input.target;
+  const [feeds, radar] = await Promise.all([
+    target === "radar"
+      ? null
+      : !env.THREAT_DB || !enabledFeeds(env).length
+        ? ("disabled" as const)
+        : refreshFeeds(env, send).catch(() => "error" as const),
+    target === "feeds"
+      ? null
+      : !env.RADAR_TOKEN || !env.REPUTATION
+        ? "disabled"
+        : refreshRadar(env, send).then(
+            () => "ok",
+            () => "error",
+          ),
+  ]);
+  const failed =
+    (feeds !== null &&
+      (typeof feeds === "string" ||
+        Object.values(feeds).some((f) => f.status === "error"))) ||
+    (radar !== null && radar !== "ok");
+  return json({ target, feeds, radar }, failed ? 503 : 200);
+}
+
 async function check(
   input: Input,
   env: Env,
@@ -97,6 +142,7 @@ async function check(
   if (isShortener(host)) return unresolved("SHORT_LINK_REQUIRES_RESOLUTION");
 
   warnings.push(...indicators(host));
+  const feeds = enabledFeeds(env);
   let googleDiagnostic: string | undefined;
   const [rep, dnsResult, ranking, threatDbResult] = await Promise.all([
     reputation(host, env, send, ctx, memory).catch((error) => {
@@ -107,11 +153,15 @@ async function check(
     }),
     dns(host, env, send),
     radar(host, env),
-    lookupHostThreats(env.THREAT_DB, host, Date.now(), enabledFeeds(env)),
+    lookupHostThreats(env.THREAT_DB, host, Date.now(), feeds),
   ]);
   if (ranking === "LOOKALIKE") warnings.push("RADAR_LOOKALIKE");
   if (dnsResult.status === "FILTERED") warnings.push("DNS_FILTER_SIGNAL");
   const threatDbMatch = threatDbResult.status === "MATCH";
+  const feedIssue =
+    threatDbResult.status === "UNAVAILABLE"
+      ? threatDbResult.feedIssue
+      : undefined;
   const intelResult = await intelligence(
     host,
     env,
@@ -172,6 +222,8 @@ async function check(
         );
   return json({
     scope: "HOST_ONLY",
+    feedIssue,
+    externalFeedsEnabled: feeds.includes("threatfox"),
     domain: host,
     verdict,
     action,
@@ -218,6 +270,21 @@ async function checkUrlIntel(input: UrlIntelInput, env: Env, send: Transport) {
   if (input.http) warnings.push("UNENCRYPTED_DESTINATION");
   const intelResult = await urlIntelligence(input.url, input.host, env, send);
   const intel = intelResult.status;
+  // Hosted clients receive a bounded category, never provider error bodies,
+  // numeric account-specific subcodes or internal configuration details.
+  const detail =
+    "diagnostic" in intelResult ? intelResult.diagnostic : undefined;
+  const reason = detail?.split("_CF_")[0];
+  const intelDiagnostic =
+    env.LOCAL_PROVIDER_TESTING === "true"
+      ? detail
+      : intel === "UNAVAILABLE" && reason
+        ? /^(HTTP_[45]\d\d|TIMEOUT|NETWORK|INVALID_RESPONSE|DOMAIN_MISMATCH|URL_MISMATCH|INVALID_RISK_LIST|NO_RESULT|API_ERROR)$/.test(
+            reason,
+          )
+          ? reason
+          : "LOOKUP_ERROR"
+        : undefined;
   const directRisk = intel === "PHISHING" || intel === "MALWARE";
   const reasons = [...warnings];
   if (directRisk || intel === "OTHER_RISK") reasons.unshift("CF_" + intel);
@@ -242,9 +309,7 @@ async function checkUrlIntel(input: UrlIntelInput, env: Env, send: Transport) {
     verdict,
     action,
     reasons,
-    ...(env.LOCAL_PROVIDER_TESTING === "true" && "diagnostic" in intelResult
-      ? { intelDiagnostic: intelResult.diagnostic }
-      : {}),
+    intelDiagnostic,
     ...(env.LOCAL_PROVIDER_TESTING === "true" &&
     "contentCategories" in intelResult &&
     intelResult.contentCategories
@@ -265,21 +330,6 @@ async function checkUrlIntel(input: UrlIntelInput, env: Env, send: Transport) {
 export function createWorker(send: Transport) {
   const memory: Cache = new Map();
   return {
-    async scheduled(
-      event: ScheduledController,
-      env: Env,
-      _ctx: ExecutionContext,
-    ) {
-      // A failed Radar request must not prevent the independent feed job.
-      const results = await Promise.allSettled([
-        !event.cron || event.cron === "17 3 * * *"
-          ? refreshRadar(env, send)
-          : undefined,
-        enabledFeeds(env).length ? refreshThreatFeeds(env, send) : undefined,
-      ]);
-      if (results.some((result) => result.status === "rejected"))
-        throw Error("Scheduled refresh unavailable");
-    },
     async fetch(
       req: Request,
       env: Env,
@@ -297,12 +347,14 @@ export function createWorker(send: Transport) {
         const isThreatHashes = url.pathname === "/v1/threat-hashes";
         const isUrlIntel = url.pathname === "/v1/url-intel";
         const isStatus = url.pathname === "/v1/status";
+        const isRefresh = url.pathname === "/v1/refresh";
         if (
           !isScan &&
           !isUrlLookup &&
           !isThreatHashes &&
           !isUrlIntel &&
           !isStatus &&
+          !isRefresh &&
           url.pathname !== "/v1/check"
         )
           return error("NOT_FOUND", 404);
@@ -330,7 +382,7 @@ export function createWorker(send: Transport) {
           const userId = await clerkUser(authorization, env);
           if (!userId) return error("UNAUTHORIZED", 401);
           if (
-            isStatus &&
+            (isStatus || isRefresh) &&
             !env.CLERK_ADMIN_IDS?.split(",").some((id) => id.trim() === userId)
           )
             return error("FORBIDDEN", 403);
@@ -402,6 +454,7 @@ export function createWorker(send: Transport) {
             ? error("TOO_LARGE", 413)
             : error("INVALID_JSON", 400);
         }
+        if (isRefresh) return await manualRefresh(data, env, send);
         if (isThreatHashes) {
           const prefixes = parsePrefixes(data);
           if (!prefixes) return error("INVALID_PREFIXES", 400);

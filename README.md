@@ -6,7 +6,7 @@ The Android client keeps the message, the original URL and the final navigation 
 
 ## Run in five minutes
 
-Use Node.js 24 LTS with npm. Open a terminal in the extracted project directory.
+Use Node.js 24.22 or later in the 24.x series with npm. Open a terminal in the extracted project directory.
 
 ```sh
 npm ci
@@ -17,7 +17,7 @@ npm run dev
 ```
 
 - The demo runs entirely against synthetic provider answers. It illustrates a clear host, a look-alike, an unresolved short link, a simulated threat and a rejected raw URL. These examples say nothing about the real sites.
-- The check command runs TypeScript, the unit tests, Wrangler's dry build and a Workers runtime test with simulated upstreams. It does not publish anything.
+- The check command runs TypeScript, the unit tests, a local `cf build` and a Workers runtime test with simulated upstreams. It does not publish anything.
 - Setup generates a random local team token and keeps any existing .dev.vars file. The dev command starts the compiled Worker in Miniflare on 127.0.0.1 port 8787. Restart it after edits.
 - In a second terminal, run `npm run smoke`. This checks liveness and submits the hostname example.org. Without a Google API key the expected answer is UNABLE_TO_VERIFY with PROVIDER_NOT_CONFIGURED. This is the correct behavior for missing evidence.
 
@@ -84,7 +84,7 @@ For D1 threat indicators, submit the same prefix batch separately to `POST /v1/t
 - `status: degraded` includes an `issues` list. Check the Google key configuration, D1 availability, enabled feed snapshots, Radar freshness and budget binding as indicated. A missing Google key is expected in offline development.
 - `database.healthy` reports database access. `database.coverage` lists each enabled external source, its freshness deadline in Unix milliseconds (zero without a usable snapshot), and whether its latest attempt failed. Counts exclude expired indicators. An empty coverage list means no external feeds are enabled.
 
-See [feed refresh behavior](docs/cloudflare.md#feed-refresh-behavior) for the lookup policy during an outage.
+Feed and Radar snapshots are updated only by an explicit operator request to `POST /v1/refresh`. See [manual refresh commands and freshness rules](docs/cloudflare.md#feed-refresh-behavior).
 
 ## Enable live providers
 
@@ -106,21 +106,38 @@ Check provider eligibility, terms, quotas and charges before enabling external s
 | Worker | Routine requests accept a hostname, hash prefixes or a Bitly code and consent flag, plus authentication and normal connection metadata. They reject raw URLs and limit bodies to 1024 bytes. Explicit URL Intelligence and public scan routes accept up to 4096 bytes and can receive full URLs, including any fragments the client sends. Strip fragments on the device. This cannot prevent an incorrect client from transmitting sensitive text in the first place. |
 | Bitly | The short identifier goes to its official expansion API. The Worker briefly receives the expanded URL, extracts the hostname and HTTP indicator and discards the other components. No request goes to that destination. |
 | Google | Four-byte SHA-256 prefixes for hostname roots or URL expressions. The Worker filters out frame-only and non-enforcing records. Full hashes are compared in the Worker for host checks and on the client for URL checks. Common URLs can be guessed from prefixes. |
-| Cloudflare | When enabled, DNS and selective domain intelligence receive the hostname. Explicit-consent `/v1/url-intel` sends the full URL (fragments stripped). The scheduled Radar download sends no submitted hostname. Public scanning is separate and discloses the selected target and report publicly. See the Cloudflare guide for quotas and limitations. |
+| Cloudflare | When enabled, DNS and selective domain intelligence receive the hostname. Explicit-consent `/v1/url-intel` sends the full URL (fragments stripped). The manual Radar download sends no submitted hostname. Public scanning is separate and discloses the selected target and report publicly. See the Cloudflare guide for quotas and limitations. |
 | D1 Threat Feeds | Stores hashed threat feed indicators (`urlhaus`, `threatfox`, `openphish`, `phishtank`, `internal`), timestamps, and expiration metadata. Checked locally via host hashes or 4-byte URL prefixes (`/v1/threat-hashes`) without storing user queries or browsing history. |
 | Cache | A bounded 512-entry in-memory prefix cache. For host checks, optional KV holds keyed prefix identifiers, provider match digests, threat types and expiry times. Both positive and negative answers use provider expiry. Android gets at most 900 seconds and zero for short-code results or incomplete checks. |
 
 The Worker creates no application request logs, per-user database, raw URL history, analytics or R2. Cloudflare and providers can still process network metadata. Review platform logs, traces and retention settings before handling real traffic. Do not put user data in query parameters or enable body logging.
 
+## Local D1 audit
+
+Run `npm run db:benchmark` for the [benchmark](docs/d1-benchmark.md). All three db scripts are local. The [schema review](docs/d1-normalization.md) includes both ER diagrams. The database migration and the CLI migration are independent.
+
 ## Cloudflare deployment checklist
 
-The project runs locally without a Cloudflare account. No deployment is needed for the offline demonstration.
+The project pins Cloudflare CLI 1.1.0. [Cloudflare’s migration guide](https://developers.cloudflare.com/cf/wrangler/migrate/) describes its separate login and bundler selection. The project uses cf commands and `cloudflare.config.ts`. Wrangler remains a build dependency for this plain Worker and provides the SQL splitter used in local tests. Build output and emulator state live under `.cloudflare/`. No account is needed for the offline demonstration. Verify the existing REPUTATION namespace and required secret names before any future publishing. Avoid provisioning a replacement KV namespace.
 
-1. Run `npx wrangler login --device --browser=false` and confirm the correct account with `npx wrangler whoami`. Review the Worker name and resource IDs in `wrangler.jsonc` before deploying. The prototype allows approximately 30 authenticated requests per minute per Clerk user per Cloudflare location.
-2. Run `npm run check` and apply pending migrations with `npx wrangler d1 migrations apply aegis-threats --remote`. Migration 0002 retains current indicators and separates host and URL keys. Pause scheduled writes during an upgrade from 0001.
-3. For first setup, put the AEGIS development instance PEM public key in `CLERK_JWT_KEY` and the Safe Browsing key in `GOOGLE_API_KEY` in .dev.vars. Run `node scripts/deploy.mjs --check` to verify the public key against Clerk. Run `node scripts/deploy.mjs --publish` only for first deployment or an intentional credential refresh. It also uploads configured Bitly, Radar, Intelligence and admin ID settings and generates a new cache secret. The Clerk secret, public scanner credentials, local team token and diagnostic flags are excluded. For routine code updates use `npx wrangler deploy`.
-4. To grant an operator access to `/v1/status`, run `npx wrangler secret put CLERK_ADMIN_IDS` and enter the comma-separated Clerk user IDs. An empty list denies all hosted status requests. The admin list is independent of sign-up restrictions.
+1. Run `npx cf auth login --device --no-browser` and confirm the correct account with `npx cf auth whoami`. Review the Worker name and resource IDs in `cloudflare.config.ts` before deploying. The prototype allows approximately 30 authenticated requests per minute per Clerk user per Cloudflare location.
+2. Run `npm run check`, `npm run db:verify` and `npm run db:local`. Read the [D1 normalization audit and rollback plan](docs/d1-normalization.md) before a separately approved schema change. The database on 0002 can continue using the dual-schema Worker. An old Worker cannot write to 0003.
+3. For first setup, put the AEGIS development instance PEM public key in `CLERK_JWT_KEY` and the Safe Browsing key in `GOOGLE_API_KEY` in .dev.vars. Run `node scripts/deploy.mjs --check` to verify the public key against Clerk. Run `node scripts/deploy.mjs --publish` only for first deployment or an intentional credential refresh. It also uploads configured Bitly, Radar, Intelligence and admin ID settings and generates a new cache secret. The Clerk secret, public scanner credentials, local team token and diagnostic flags are excluded. For routine code updates use `npx cf deploy`.
+4. To grant an operator access to `/v1/status` and `/v1/refresh`, run `npx cf workers secrets update CLERK_ADMIN_IDS --worker aegis-ps05` and enter the comma-separated Clerk user IDs. An empty list denies all hosted status requests. The admin list is independent of sign-up restrictions.
 5. Check public `GET /health`, a protected request without a token (401), a signed-in host request (200), and operator status. Invite testers from the AEGIS Clerk dashboard. Configure the Android application in Clerk before mobile sign-in. Offline verification accepts a valid session until its token expires. After a Clerk signing key rotation, replace the public key and revalidate. This deployment uses Clerk development credentials. Switch issuer, verification key and Android publishable key together for a production instance.
+
+### Add missing Worker secrets
+
+Place the desired `KEY="VALUE"` entries in the ignored `.worker-secrets` file at the project root. Keep flags and quota limits in `cloudflare.config.ts`. Use the same cf login as the deployment.
+
+```sh
+npm run secrets:missing
+npm run secrets:missing -- --apply
+```
+
+The first command previews names. The second reads the remote list again, sends missing entries in one batch using a private stdin pipe to the cf subprocess and verifies the names afterward. It skips existing names, blank values, literal `...`, regular variables and keys outside the allowlist in `scripts/missing-secrets.mjs`. It does not generate a cache key or publish local source code. Cloudflare activates the secret changes immediately.
+
+Run one updater at a time. The cf bulk-edit operation can replace a secret if another process creates that same name between the list and upload requests.
 
 ## Scope and references
 

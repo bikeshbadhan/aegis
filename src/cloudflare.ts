@@ -1,5 +1,6 @@
 import { parse } from "tldts";
 import { hostname } from "./input.ts";
+import { refreshThreatFeeds } from "./feeds.ts";
 import { request, record, IntelFailure, intelErrorCode } from "./providers.ts";
 import type { Env, Transport } from "./providers.ts";
 
@@ -180,14 +181,17 @@ export async function dns(host: string, env: Env, send: Transport) {
   return { status: "INCONCLUSIVE", ttl: 0 };
 }
 
-// One global SQLite-backed Durable Object serializes monthly reservations.
-// It receives no submitted domains, client identity, or provider credentials in requests.
+// The quota object and the feed refresh object have separate IDs and state.
+// Neither receives submitted domains, identities, or credentials in requests.
 export class ProviderBudget {
+  env: Env;
+  refreshing?: ReturnType<typeof refreshThreatFeeds>;
   scanCap: number;
   state: DurableObjectState;
   cap: number;
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
+    this.env = env;
     const limit = Number(env.SCAN_MONTHLY_LIMIT ?? "100");
     this.scanCap =
       Number.isInteger(limit) && limit > 0 ? Math.min(limit, 5000) : 0;
@@ -199,6 +203,16 @@ export class ProviderBudget {
   }
   async fetch(req: Request) {
     const path = new URL(req.url).pathname;
+    if (req.method === "POST" && path === "/refresh-feeds") {
+      // Coalesce simultaneous operator requests. Keep ingestion work
+      // outside the foreground HTTP handler and the quota object's queue.
+      this.refreshing ??= refreshThreatFeeds(this.env, (url, init) =>
+        fetch(url, init),
+      ).finally(() => {
+        this.refreshing = undefined;
+      });
+      return Response.json(await this.refreshing);
+    }
     const month = new Date().toISOString().slice(0, 7);
     if (req.method === "GET" && path === "/status") {
       const [intelRow, scanRow] = await Promise.all([
@@ -377,7 +391,7 @@ export async function urlIntelligence(
         method: "GET",
         headers: { Authorization: "Bearer " + slot.token },
       },
-      env.LOCAL_PROVIDER_TESTING === "true" ? "intel" : false,
+      "intel",
     );
     if (!record(data) || data.success !== true)
       return unavailable("API_ERROR" + intelErrorCode(data));
@@ -404,7 +418,16 @@ export async function urlIntelligence(
       }
     } else if (rawHost) {
       if (hostname(rawHost) !== host) return unavailable("DOMAIN_MISMATCH");
-    } else if (data.result.risk_type == null) {
+    } else if (
+      data.result.risk_type == null ||
+      (Array.isArray(data.result.risk_type) &&
+        data.result.risk_type.length === 0 &&
+        rawFullUrl === "" &&
+        data.result.hostname === "" &&
+        data.result.url_path === "")
+    ) {
+      // A blank URL record with an empty risk list has no target to verify.
+      // It is neither an explicit negative for this URL nor a host mismatch.
       return { status: "NO_CLASSIFICATION" };
     } else {
       return unavailable("DOMAIN_MISMATCH");

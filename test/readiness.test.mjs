@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createWorker } from "../src/index.ts";
 import { refreshOpenPhish, refreshThreatFeeds } from "../src/feeds.ts";
 import {
   addInternalIndicator,
@@ -65,11 +64,13 @@ test("missing and stale feed snapshots hold negative results while existing matc
     assert.equal(cold.action, "HOLD");
     assert.equal(cold.ttlSeconds, 0);
     assert.equal(cold.evidence.threatdb, "UNAVAILABLE");
+    assert.equal(cold.feedIssue, age ? "STALE" : "PENDING");
     assert.deepEqual(cold.reasons, ["THREAT_DB_UNAVAILABLE"]);
     const res = await run(query, lookup);
     assert.equal(res.status, 503);
     assert.equal(res.data.ttlSeconds, 0);
     assert.equal(res.data.error, "THREAT_FEEDS_UNAVAILABLE");
+    assert.equal(res.data.feedIssue, age ? "STALE" : "PENDING");
   }
 
   const googleMatch = await setup(() => flagged(host.domain), env).run(host);
@@ -95,6 +96,25 @@ test("missing and stale feed snapshots hold negative results while existing matc
   assert.equal((await run(null, status)).data.status, "ok");
   assert.equal((await run(host)).data.action, "CONTINUE_CHECKS");
   assert.equal((await run(query, lookup)).status, 200);
+});
+
+test("failed first refresh reports a feed outage without exposing upstream details", async () => {
+  const env = { THREAT_DB: createMemoryThreatDb(), ABUSECH_AUTH_KEY: "dummy" };
+  await refreshThreatFeeds(
+    env,
+    async () => new Response("private", { status: 403 }),
+  );
+  const { run } = setup(clear, env);
+  const cold = await run(host);
+  const partial = await run(query, lookup);
+  assert.equal(cold.data.feedIssue, "FAILED");
+  assert.equal(partial.data.feedIssue, "FAILED");
+  assert.equal(cold.data.action, "HOLD");
+  assert.equal(partial.status, 503);
+  assert.doesNotMatch(
+    JSON.stringify([cold.data, partial.data]),
+    /private|dummy|403/,
+  );
 });
 
 test("URL-only outages spare host checks and last-good data has a bounded lifetime", async () => {
@@ -173,23 +193,23 @@ test("overfull D1 buckets fail instead of reporting a complete lookup", async ()
 
 test("an independent Radar failure still allows feed sync", async () => {
   const db = createMemoryThreatDb();
-  const worker = createWorker(async (url) => {
-    if (url.includes("/ranking/top")) throw Error("sensitive");
-    return new Response("https://example.org/path");
-  });
-  await assert.rejects(
-    worker.scheduled(
-      { cron: "17 3 * * *" },
-      {
-        THREAT_DB: db,
-        ENABLE_OPENPHISH: "true",
-        RADAR_TOKEN: "fake",
-        REPUTATION: {},
-      },
-      {},
-    ),
-    /Scheduled refresh unavailable/,
+  const { run } = setup(
+    async (url) => {
+      if (url.includes("/ranking/top")) throw Error("sensitive");
+      return new Response("https://example.org/path");
+    },
+    {
+      THREAT_DB: db,
+      ENABLE_OPENPHISH: "true",
+      RADAR_TOKEN: "fake",
+      REPUTATION: {},
+    },
   );
+  const res = await run({ target: "all" }, { path: "/v1/refresh" });
+  assert.equal(res.status, 503);
+  assert.equal(res.data.radar, "error");
+  assert.equal(res.data.feeds.openphish.status, "ok");
+  assert(!JSON.stringify(res.data).includes("sensitive"));
   assert.equal((await getThreatDbHealth(db)).totalIndicators, 1);
 });
 

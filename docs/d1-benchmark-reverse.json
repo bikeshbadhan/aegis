@@ -1,0 +1,243 @@
+{
+  "node": "v24.22.1",
+  "inventory": {
+    "n": 7234,
+    "hosts": 561,
+    "expr": 7187,
+    "scoped": 7218
+  },
+  "v3": {
+    "seed": {
+      "n": 1,
+      "medianMs": 699.953,
+      "p95Ms": 699.953,
+      "reads": 65117,
+      "writes": 44342,
+      "calls": 84,
+      "size": 1765376
+    },
+    "hostHit": {
+      "n": 60,
+      "medianMs": 3.014,
+      "p95Ms": 3.634,
+      "reads": 7,
+      "writes": 0,
+      "calls": 1,
+      "size": 1765376
+    },
+    "sharedHostMiss": {
+      "n": 60,
+      "medianMs": 5.217,
+      "p95Ms": 6.433,
+      "reads": 7,
+      "writes": 0,
+      "calls": 2,
+      "size": 1765376
+    },
+    "prefixHit": {
+      "n": 60,
+      "medianMs": 5.007,
+      "p95Ms": 7.026,
+      "reads": 9,
+      "writes": 0,
+      "calls": 2,
+      "size": 1765376
+    },
+    "prefixMiss": {
+      "n": 60,
+      "medianMs": 5.024,
+      "p95Ms": 8.226,
+      "reads": 5,
+      "writes": 0,
+      "calls": 2,
+      "size": 1765376
+    },
+    "prefix30": {
+      "n": 60,
+      "medianMs": 5.237,
+      "p95Ms": 6.938,
+      "reads": 184,
+      "writes": 0,
+      "calls": 2,
+      "size": 1765376
+    },
+    "health": {
+      "n": 60,
+      "medianMs": 4.72,
+      "p95Ms": 6.684,
+      "reads": 7238,
+      "writes": 0,
+      "calls": 2,
+      "size": 1765376
+    },
+    "repeat500": {
+      "n": 7,
+      "medianMs": 51.822,
+      "p95Ms": 57.926,
+      "reads": 10629,
+      "writes": 1001,
+      "calls": 8,
+      "size": 1761280
+    },
+    "churn500": {
+      "n": 1,
+      "medianMs": 61.616,
+      "p95Ms": 61.616,
+      "reads": 12127,
+      "writes": 2800,
+      "calls": 8,
+      "size": 1798144
+    },
+    "foxRefresh": {
+      "n": 5,
+      "medianMs": 22.51,
+      "p95Ms": 26.611,
+      "reads": 1814,
+      "writes": 301,
+      "calls": 5,
+      "size": 1802240
+    },
+    "disabled": {
+      "n": 1,
+      "medianMs": 10.912,
+      "p95Ms": 10.912,
+      "reads": 6,
+      "writes": 2,
+      "calls": 4,
+      "size": 1802240
+    },
+    "novel500": {
+      "n": 1,
+      "medianMs": 73.757,
+      "p95Ms": 73.757,
+      "reads": 11129,
+      "writes": 4001,
+      "calls": 8,
+      "size": 1941504
+    }
+  },
+  "v2": {
+    "seed": {
+      "n": 1,
+      "medianMs": 8299.723,
+      "p95Ms": 8299.723,
+      "reads": 14477,
+      "writes": 36178,
+      "calls": 84,
+      "size": 2584576
+    },
+    "hostHit": {
+      "n": 60,
+      "medianMs": 2.512,
+      "p95Ms": 2.828,
+      "reads": 8,
+      "writes": 0,
+      "calls": 1,
+      "size": 2584576
+    },
+    "sharedHostMiss": {
+      "n": 60,
+      "medianMs": 4.523,
+      "p95Ms": 5.747,
+      "reads": 9,
+      "writes": 0,
+      "calls": 2,
+      "size": 2584576
+    },
+    "prefixHit": {
+      "n": 60,
+      "medianMs": 4.428,
+      "p95Ms": 4.961,
+      "reads": 7,
+      "writes": 0,
+      "calls": 2,
+      "size": 2584576
+    },
+    "prefixMiss": {
+      "n": 60,
+      "medianMs": 4.362,
+      "p95Ms": 5.066,
+      "reads": 6,
+      "writes": 0,
+      "calls": 2,
+      "size": 2584576
+    },
+    "prefix30": {
+      "n": 60,
+      "medianMs": 4.709,
+      "p95Ms": 5.351,
+      "reads": 124,
+      "writes": 0,
+      "calls": 2,
+      "size": 2584576
+    },
+    "health": {
+      "n": 60,
+      "medianMs": 4.436,
+      "p95Ms": 5.242,
+      "reads": 7238,
+      "writes": 0,
+      "calls": 2,
+      "size": 2584576
+    },
+    "repeat500": {
+      "n": 7,
+      "medianMs": 587.289,
+      "p95Ms": 639.749,
+      "reads": 8129,
+      "writes": 2501,
+      "calls": 8,
+      "size": 2588672
+    },
+    "churn500": {
+      "n": 1,
+      "medianMs": 586.596,
+      "p95Ms": 586.596,
+      "reads": 7829,
+      "writes": 2801,
+      "calls": 8,
+      "size": 2605056
+    },
+    "foxRefresh": {
+      "n": 5,
+      "medianMs": 180.156,
+      "p95Ms": 190.841,
+      "reads": 1064,
+      "writes": 751,
+      "calls": 5,
+      "size": 2609152
+    },
+    "disabled": {
+      "n": 1,
+      "medianMs": 9.92,
+      "p95Ms": 9.92,
+      "reads": 8,
+      "writes": 2,
+      "calls": 4,
+      "size": 2609152
+    },
+    "upgrade": {
+      "ms": 85.38,
+      "reads": 167585,
+      "writes": 44400,
+      "peakReported": 4415488,
+      "size": 1806336
+    },
+    "rollback": {
+      "ms": 49.03,
+      "reads": 173932,
+      "writes": 36200,
+      "peakReported": 3448832,
+      "size": 2453504
+    },
+    "novel500": {
+      "n": 1,
+      "medianMs": 603.891,
+      "p95Ms": 603.891,
+      "reads": 7629,
+      "writes": 2501,
+      "calls": 8,
+      "size": 2666496
+    }
+  }
+}

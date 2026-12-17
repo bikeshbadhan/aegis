@@ -70,6 +70,7 @@ test("D1 stores hashed indicators without user history and supports host and pre
 
   // Host check on shared host with only a URL-level indicator does not falsely block the root domain.
   const sharedHost = await run({ domain: "cdn.example.org" });
+  assert.equal(sharedHost.data.externalFeedsEnabled, false);
   assert.equal(sharedHost.data.evidence.threatdb, "NO_MATCH");
   assert.equal(sharedHost.data.action, "CONTINUE_CHECKS");
 
@@ -86,6 +87,7 @@ test("D1 stores hashed indicators without user history and supports host and pre
   );
   assert.equal(hashRes.status, 200);
   assert.equal(hashRes.data.scope, "THREAT_DB_HASHES");
+  assert.equal(hashRes.data.externalFeedsEnabled, false);
   assert.deepEqual(hashRes.data.matches, [
     { full: fullHash, threat: "MALWARE", source: "internal" },
   ]);

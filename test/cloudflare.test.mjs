@@ -556,6 +556,18 @@ test("URL Intelligence requires explicit consent, strips fragments, and handles 
     ],
     [
       {
+        full_url: "",
+        hostname: "",
+        url_path: "",
+        risk_type: [],
+        content_categories: [],
+      },
+      "NO_CLASSIFICATION",
+      "HOLD",
+      undefined,
+    ],
+    [
+      {
         hostname: "",
         full_url: "",
       },
@@ -660,6 +672,25 @@ test("URL Intelligence requires explicit consent, strips fragments, and handles 
   assert.equal(limRes.data.intelDiagnostic, "LOCAL_LIMIT");
   assert.equal(limRes.data.action, "HOLD");
   assert.equal(limited.calls.length, 0);
+});
+
+test("hosted URL diagnostics distinguish a blank record from an upstream denial", async () => {
+  const input = { url: "https://example.org/", userInitiated: true, sendFullUrl: true };
+  const options = { path: "/v1/url-intel" };
+  const blank = setup(() => Response.json({
+    success: true,
+    result: { hostname: "", full_url: "", url_path: "", risk_type: [] },
+  }), intel);
+  const result = await blank.run(input, options);
+  assert.equal(result.data.evidence.urlIntel, "NO_CLASSIFICATION");
+  assert.equal(result.data.action, "HOLD");
+  const denied = setup(() => Response.json({
+    errors: [{ code: 12345, message: "PRIVATE" }],
+  }, { status: 403 }), intel);
+  const failure = await denied.run(input, options);
+  assert.equal(failure.data.intelDiagnostic, "HTTP_403");
+  assert.equal(failure.data.action, "HOLD");
+  assert.doesNotMatch(JSON.stringify(failure.data), /12345|PRIVATE|intelKey/);
 });
 
 test("manual full URL scanner requires explicit opt-in, strips fragments, and isolates ticket scope", async () => {

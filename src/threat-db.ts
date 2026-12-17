@@ -30,7 +30,10 @@ export type FeedStatusRow = {
 
 const encoder = new TextEncoder();
 const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
-const schemaReady = new WeakMap<D1Database, Promise<void>>();
+const schemaReady = new WeakMap<
+  D1Database,
+  { version: Promise<2 | 3>; until: number }
+>();
 
 const schemaStatements = [
   `CREATE TABLE IF NOT EXISTS threat_indicators (
@@ -65,30 +68,55 @@ const schemaStatements = [
   "PRAGMA table_info(threat_indicators)",
 ];
 
-/** Ensure tables and indexes exist on first use in an isolate (including local Miniflare). */
-export async function ensureThreatSchema(db: D1Database): Promise<void> {
-  const pending = schemaReady.get(db);
-  if (pending) return pending;
-  const ready = db
-    .batch<{ name: string; pk: number }>(
-      schemaStatements.map((sql) => db.prepare(sql)),
-    )
-    .then((responses) => {
-      // CREATE IF NOT EXISTS leaves an existing v1 database unchanged.
-      const columns = responses.at(-1)?.results;
-      if (
-        !columns?.some(
-          (column) => column.name === "indicator_type" && column.pk === 3,
-        )
+// Detect the installed version without changing existing tables. An empty
+// binding still gets the v2 bootstrap. Schema upgrades require explicit migrations.
+async function detectSchema(db: D1Database): Promise<2 | 3> {
+  const object = await db
+    .prepare("SELECT type FROM sqlite_schema WHERE name='threat_indicators'")
+    .first<{ type: string }>();
+  if (object?.type === "view") {
+    const { results } = await db
+      .prepare("PRAGMA table_info(threat_observations)")
+      .all<{ name: string; pk: number }>();
+    if (
+      ["expr_id", "indicator_type", "source"].every((name, i) =>
+        results.some((c) => c.name === name && c.pk === i + 1),
       )
-        throw Error("THREAT_SCHEMA_UPGRADE_REQUIRED");
-    })
-    .catch((error) => {
-      schemaReady.delete(db);
-      throw error;
-    });
-  schemaReady.set(db, ready);
+    )
+      return 3;
+    throw Error("THREAT_SCHEMA_UPGRADE_REQUIRED");
+  }
+  const statements = object ? schemaStatements.slice(-1) : schemaStatements;
+  const responses = await db.batch<{ name: string; pk: number }>(
+    statements.map((sql) => db.prepare(sql)),
+  );
+  const columns = responses.at(-1)?.results;
+  if (!columns?.some((c) => c.name === "indicator_type" && c.pk === 3))
+    throw Error("THREAT_SCHEMA_UPGRADE_REQUIRED");
+  return 2;
+}
+
+export function ensureThreatSchema(db: D1Database): Promise<2 | 3> {
+  const pending = schemaReady.get(db);
+  if (pending && pending.until > Date.now()) return pending.version;
+  // A live binding can outlast a migration. Recheck after one minute even
+  // when the Worker itself hasn't been redeployed.
+  const ready = detectSchema(db).catch((error) => {
+    schemaReady.delete(db);
+    throw error;
+  });
+  schemaReady.set(db, { version: ready, until: Date.now() + 60_000 });
   return ready;
+}
+
+function observations(version: 2 | 3) {
+  return version === 3 ? "threat_observations" : "threat_indicators";
+}
+
+function lookupRelation(version: 2 | 3) {
+  return version === 3
+    ? "threat_expressions JOIN threat_observations USING(expr_id)"
+    : "threat_indicators";
 }
 
 function unescapeBytes(text: string): string {
@@ -218,6 +246,59 @@ export async function buildHostIndicator(
   };
 }
 
+// Each bounded batch binds only hashes and source facts. A digest with a
+// conflicting host must abort the batch, never silently reassign observations.
+async function storeNormalized(
+  db: D1Database,
+  source: ThreatSource,
+  chunk: ThreatIndicator[],
+) {
+  const rows = JSON.stringify(
+    chunk.map((e) => [
+      e.indicatorHash,
+      e.hostHash,
+      e.indicatorType,
+      e.threatType,
+      e.confidence,
+      e.firstSeenMs,
+      e.lastSeenMs,
+      e.expiresAtMs,
+    ]),
+  );
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO threat_hosts(host_hash)
+      SELECT DISTINCT json_extract(value,'$[1]') FROM json_each(?) WHERE true
+      ON CONFLICT(host_hash) DO NOTHING`,
+      )
+      .bind(rows),
+    db
+      .prepare(
+        `INSERT INTO threat_expressions(indicator_hash,host_id)
+      SELECT json_extract(value,'$[0]'),h.host_id FROM json_each(?)
+      JOIN threat_hosts h ON h.host_hash=json_extract(value,'$[1]') WHERE true
+      ON CONFLICT(indicator_hash) DO UPDATE SET host_id=NULL
+        WHERE host_id<>excluded.host_id`,
+      )
+      .bind(rows),
+    db
+      .prepare(
+        `INSERT INTO threat_observations
+      (expr_id,indicator_type,source,threat_type,confidence,first_seen_ms,last_seen_ms,expires_at_ms)
+      SELECT e.expr_id,json_extract(value,'$[2]'),?,json_extract(value,'$[3]'),
+        json_extract(value,'$[4]'),json_extract(value,'$[5]'),
+        json_extract(value,'$[6]'),json_extract(value,'$[7]')
+      FROM json_each(?) JOIN threat_expressions e
+        ON e.indicator_hash=json_extract(value,'$[0]') WHERE true
+      ON CONFLICT(expr_id,indicator_type,source) DO UPDATE SET
+        threat_type=excluded.threat_type,confidence=excluded.confidence,
+        last_seen_ms=excluded.last_seen_ms,expires_at_ms=excluded.expires_at_ms`,
+      )
+      .bind(source, rows),
+  ]);
+}
+
 /**
  * Upsert normalized hashed indicators for a feed source in D1, prune expired rows for
  * that source, and update feed run metadata.
@@ -228,13 +309,15 @@ export async function upsertIndicators(
   entries: ThreatIndicator[],
   nowMs = Date.now(),
 ): Promise<number> {
-  await ensureThreatSchema(db);
+  const version = await ensureThreatSchema(db);
   // A host and its root URL share a digest but have independent scope and expiry.
   const deduped = new Map<string, ThreatIndicator>();
   for (const entry of entries) {
     if (entry.expiresAtMs <= nowMs) continue;
     const key = entry.indicatorType + ":" + entry.indicatorHash;
     const prev = deduped.get(key);
+    if (version === 3 && prev && entry.hostHash !== prev.hostHash)
+      throw Error("CONFLICTING_INDICATOR_HOST");
     if (
       !prev ||
       entry.expiresAtMs > prev.expiresAtMs ||
@@ -256,9 +339,13 @@ export async function upsertIndicators(
     confidence = excluded.confidence,
     last_seen_ms = excluded.last_seen_ms,
     expires_at_ms = excluded.expires_at_ms`;
-  const batchSize = 50;
+  const batchSize = 100;
   for (let i = 0; i < unique.length; i += batchSize) {
     const chunk = unique.slice(i, i + batchSize);
+    if (version === 3) {
+      await storeNormalized(db, source, chunk);
+      continue;
+    }
     await db.batch(
       chunk.map((item) =>
         db
@@ -280,13 +367,13 @@ export async function upsertIndicators(
   }
   await db
     .prepare(
-      "DELETE FROM threat_indicators WHERE source = ? AND expires_at_ms <= ?",
+      `DELETE FROM ${observations(version)} WHERE source = ? AND expires_at_ms <= ?`,
     )
     .bind(source, nowMs)
     .run();
   const countRow = await db
     .prepare(
-      "SELECT COUNT(*) AS total FROM threat_indicators WHERE source = ? AND expires_at_ms > ?",
+      `SELECT COUNT(*) AS total FROM ${observations(version)} WHERE source = ? AND expires_at_ms > ?`,
     )
     .bind(source, nowMs)
     .first<{ total: number }>();
@@ -314,10 +401,10 @@ export async function recordFeedStatus(
   errorCode: string | null = null,
   nowMs = Date.now(),
 ): Promise<void> {
-  await ensureThreatSchema(db);
+  const version = await ensureThreatSchema(db);
   const countRow = await db
     .prepare(
-      "SELECT COUNT(*) AS total FROM threat_indicators WHERE source = ? AND expires_at_ms > ?",
+      `SELECT COUNT(*) AS total FROM ${observations(version)} WHERE source = ? AND expires_at_ms > ?`,
     )
     .bind(source, nowMs)
     .first<{ total: number }>();
@@ -349,20 +436,33 @@ function hostHierarchy(host: string): string[] {
 }
 
 // A failed refresh can still leave a usable last successful snapshot.
-async function coverageExpiry(
+async function coverage(
   db: D1Database,
   sources: ExternalFeed[],
   nowMs: number,
 ) {
-  if (!sources.length) return Infinity;
-  const health = feedHealth(sources, await readFeedRuns(db), nowMs);
-  return Math.min(...health.map((feed) => feed.freshUntilMs));
+  if (!sources.length) return { expires: Infinity, issue: undefined };
+  const runs = await readFeedRuns(db);
+  const health = feedHealth(sources, runs, nowMs);
+  const expires = Math.min(...health.map((feed) => feed.freshUntilMs));
+  const pending = sources.some(
+    (source) =>
+      !runs.some((run) => run.source === source && run.status !== "disabled"),
+  );
+  const issue = pending
+    ? ("PENDING" as const)
+    : health.some((feed) => !feed.fresh && feed.failed)
+      ? ("FAILED" as const)
+      : expires <= nowMs
+        ? ("STALE" as const)
+        : undefined;
+  return { expires, issue };
 }
 
 export type HostThreatResult =
   | { status: "DISABLED" }
   | { status: "NO_MATCH"; expires: number }
-  | { status: "UNAVAILABLE" }
+  | { status: "UNAVAILABLE"; feedIssue?: "PENDING" | "FAILED" | "STALE" }
   | {
       status: "MATCH";
       threat: ThreatType;
@@ -380,17 +480,22 @@ export async function lookupHostThreats(
   const hostFeeds = sources.filter((source) => source === "threatfox");
   if (!db) return { status: hostFeeds.length ? "UNAVAILABLE" : "DISABLED" };
   try {
-    await ensureThreatSchema(db);
+    const version = await ensureThreatSchema(db);
     const names = hostHierarchy(host);
     const hashes = await Promise.all(
-      names.map(async (name) => (await sha256Base64(name)).full),
+      // Host indicators are always SHA256(host + "/"). Probe the unique
+      // expression index directly to avoid scanning all URLs on shared hosts.
+      names.map(
+        async (name) =>
+          (await sha256Base64(version === 3 ? name + "/" : name)).full,
+      ),
     );
     const placeholders = hashes.map(() => "?").join(", ");
     const row = await db
       .prepare(
-        `SELECT threat_type, source, expires_at_ms FROM threat_indicators
+        `SELECT threat_type, source, expires_at_ms FROM ${lookupRelation(version)}
          WHERE indicator_type = 'host'
-           AND host_hash IN (${placeholders})
+           AND ${version === 3 ? "indicator_hash" : "host_hash"} IN (${placeholders})
            AND expires_at_ms > ?
          ORDER BY confidence DESC, last_seen_ms DESC
          LIMIT 1`,
@@ -408,10 +513,10 @@ export async function lookupHostThreats(
         source: row.source,
         expires: row.expires_at_ms,
       };
-    const expires = await coverageExpiry(db, hostFeeds, nowMs);
+    const { expires, issue } = await coverage(db, hostFeeds, nowMs);
     return expires > nowMs
       ? { status: "NO_MATCH", expires }
-      : { status: "UNAVAILABLE" };
+      : { status: "UNAVAILABLE", feedIssue: issue };
   } catch {
     return { status: "UNAVAILABLE" };
   }
@@ -423,12 +528,12 @@ export async function lookupThreatPrefixes(
   nowMs = Date.now(),
   sources: ExternalFeed[] = [],
 ) {
-  await ensureThreatSchema(db);
+  const version = await ensureThreatSchema(db);
   const placeholders = prefixes.map(() => "?").join(", ");
   const { results } = await db
     .prepare(
       `SELECT indicator_hash AS full, threat_type AS threat, source, expires_at_ms
-       FROM threat_indicators
+       FROM ${lookupRelation(version)}
        WHERE sb_prefix IN (${placeholders})
          AND expires_at_ms > ?
        ORDER BY confidence DESC, last_seen_ms DESC
@@ -444,15 +549,17 @@ export async function lookupThreatPrefixes(
   // Returning a truncated bucket could hide the only exact match.
   if (!Array.isArray(results) || results.length > 1024)
     throw Error("INCOMPLETE_BUCKET");
-  const coverage = await coverageExpiry(db, sources, nowMs);
+  const { expires: freshUntil, issue } = await coverage(db, sources, nowMs);
   const expires = Math.min(
-    coverage,
+    freshUntil,
     ...results.map((row) => row.expires_at_ms),
   );
   const remaining = expires - nowMs;
   return {
     ...(remaining <= 0 ? { error: "THREAT_FEEDS_UNAVAILABLE" } : {}),
+    feedIssue: issue,
     scope: "THREAT_DB_HASHES" as const,
+    externalFeedsEnabled: sources.length > 0,
     prefixCount: prefixes.length,
     matches: results.map((row) => ({
       full: row.full,
@@ -487,11 +594,11 @@ export async function getThreatDbHealth(
     };
   }
   try {
-    await ensureThreatSchema(db);
+    const version = await ensureThreatSchema(db);
     const [counts, feeds] = await Promise.all([
       db
         .prepare(
-          "SELECT source, COUNT(*) AS total FROM threat_indicators WHERE expires_at_ms > ? GROUP BY source",
+          `SELECT source, COUNT(*) AS total FROM ${observations(version)} WHERE expires_at_ms > ? GROUP BY source`,
         )
         .bind(nowMs)
         .all<{ source: string; total: number }>(),

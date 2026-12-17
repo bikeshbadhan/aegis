@@ -34,7 +34,7 @@ if (!bindings.AEGIS_TOKEN || bindings.AEGIS_TOKEN.length < 32)
 const mf = new Miniflare(
   convertV4MiniflareOptions({
     modules: true,
-    scriptPath: "dist/index.js",
+    scriptPath: ".cloudflare/output/v1/workers/default/bundle/index.js",
     compatibilityDate: "2026-12-01",
     host: "127.0.0.1",
     port: 8787,
@@ -50,18 +50,6 @@ const mf = new Miniflare(
   }),
 );
 await mf.ready;
-if (
-  bindings.RADAR_TOKEN ||
-  bindings.ABUSECH_AUTH_KEY ||
-  bindings.ENABLE_OPENPHISH === "true" ||
-  bindings.PHISHTANK_APP_KEY ||
-  bindings.ENABLE_PHISHTANK === "true"
-) {
-  const worker = await mf.getWorker();
-  await worker
-    .scheduled({ cron: "17 3 * * *" })
-    .catch(() => console.warn("Scheduled refresh unavailable."));
-}
 console.log(
   "AEGIS ready at http://127.0.0.1:8787. Press Ctrl+C to stop. Restart after edits.",
 );

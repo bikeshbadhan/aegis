@@ -1,5 +1,5 @@
 // First deployment or deliberate refresh of the hosted prototype's secrets.
-// Use plain wrangler deploy for code-only updates.
+// Use plain cf deploy for code-only updates.
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { createPublicKey, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -52,7 +52,7 @@ try {
   const file = join(folder, "bindings.json");
   writeFileSync(file, JSON.stringify(secrets), { mode: 0o600, flag: "wx" });
   const result = spawnSync(
-    "node_modules/.bin/wrangler",
+    "node_modules/.bin/cf",
     ["deploy", "--secrets-file", file],
     { stdio: "inherit" },
   );

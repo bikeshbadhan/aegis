@@ -4,7 +4,7 @@ import type { FeedStatusRow, ThreatSource } from "./threat-db.ts";
 export type ExternalFeed = Exclude<ThreatSource, "internal">;
 const hour = 3_600_000;
 
-// Allow two missed hourly jobs beyond the normal refresh interval.
+// Freshness is independent of how often an operator refreshes the snapshot.
 // Only ThreatFox supplies host-level indicators.
 const maxAgeMs = {
   urlhaus: 3 * hour,
